@@ -207,6 +207,19 @@ else()
     target_compile_definitions(benchmark_joint_impedance PRIVATE KINOVA_NO_KORTEX)
 endif()
 
+# benchmark_joint_position runs JointPositionMode through the RtExecutor and
+# reports timing -- the instrument for changes to the position-mode clamp.
+# --past-limit starts the sim with joint 4 past its lower limit. Verified with --sim.
+add_executable(benchmark_joint_position apps/benchmark_joint_position.cpp)
+target_link_libraries(benchmark_joint_position PRIVATE kinova_lowlevel Eigen3::Eigen)
+target_include_directories(benchmark_joint_position PRIVATE include)
+if(KINOVA_ENABLE_KORTEX)
+    target_include_directories(benchmark_joint_position PRIVATE ${KORTEX_INCLUDE_DIRS})
+    target_compile_definitions(benchmark_joint_position PRIVATE _OS_UNIX)
+else()
+    target_compile_definitions(benchmark_joint_position PRIVATE KINOVA_NO_KORTEX)
+endif()
+
 # benchmark_cartesian_impedance runs CartesianImpedanceMode through the
 # RtExecutor and reports timing. Verified with --sim (SimTransport); the real
 # KORTEX path is compiled in but only built/linked, never exercised while the
