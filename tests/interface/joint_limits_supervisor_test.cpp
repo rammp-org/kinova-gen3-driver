@@ -377,8 +377,7 @@ TEST(JointLimitsSupervisor, RefusedOnMeasuredQBeforeTheFirstCheck) {
   JointFeedback fb;
   f.tap.receive(fb);  // publishes the measured q into the snapshot
   ASSERT_EQ(f.sup.joint_limits_status().state, JointLimitsState::kWithin);
-  const std::string why =
-      "joint 4 is 0.200 rad past its lower limit; call /recover_joint_limits";
+  const std::string why = "joint 4 is 0.200 rad past its lower limit; call /recover_joint_limits";
   EXPECT_EQ(f.sup.on_trajectory_goal(position_goal(fb.q)), GoalResponse::kReject);
   StreamOpenRequest r;
   r.timeout_s = 0.5;
