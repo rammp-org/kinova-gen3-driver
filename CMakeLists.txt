@@ -310,6 +310,18 @@ else()
     target_compile_definitions(velocity_hold_check PRIVATE KINOVA_NO_KORTEX)
 endif()
 
+# TEMPORARY bring-up harness — delete this target with the app once answered.
+# base_imu_check answers ONE question for held-object stabilization: are the arm
+# base IMU fields live while the arm is in low-level servoing? READ-ONLY: its own
+# UDP session, RefreshFeedback() only; no command, no servoing-mode change.
+# KORTEX builds only (it is nothing but KORTEX calls).
+if(KINOVA_ENABLE_KORTEX)
+    add_executable(base_imu_check apps/base_imu_check.cpp)
+    target_include_directories(base_imu_check PRIVATE ${KORTEX_INCLUDE_DIRS})
+    target_compile_definitions(base_imu_check PRIVATE _OS_UNIX)
+    target_link_libraries(base_imu_check PRIVATE kinova_lowlevel::kortex_api pthread dl)
+endif()
+
 # TEMPORARY bring-up harness — delete this target with the app once validated.
 # joint_torque_check is the hardware validation harness for JointTorqueMode.
 # benchmark_grav_comp covers the zero-feedforward case; this covers the thing the
