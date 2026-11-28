@@ -21,10 +21,17 @@ using JointVec = Eigen::Matrix<double, 7, 1>;       // SI: rad, rad/s, or N·m
 
 enum class ActuatorMode : uint8_t { kPosition, kVelocity, kTorque, kCurrent };
 
+struct BaseImu {                    // the arm base's IMU, arm base frame
+  Eigen::Vector3d accel;            // m/s², as KORTEX reports it (no sign flip, gravity included)
+  Eigen::Vector3d gyro;             // rad/s (KORTEX's deg/s converted at the Transport)
+  bool valid = false;               // false: no IMU on this transport, or a value not finite
+};
+
 struct JointFeedback {
   JointVec q, qd, tau, current;     // position, velocity, torque, current
   uint64_t frame_id = 0;
   bool     fault = false;
+  BaseImu  base_imu;
 };
 
 struct JointCommand {
@@ -35,6 +42,13 @@ struct JointCommand {
 
 Fixed-size, allocation-free POD value types shared by every unit. No KORTEX or
 Pinocchio types leak through them.
+
+`base_imu` is a pass-through: `KortexTransport` copies the base's six IMU values
+from the same cyclic feedback it reads everything else from, and nothing in the
+control loop reads them. `SimTransport` reports the base at rest,
+`accel = (0, 0, SimTransport::kRestAccelZ)` with `kRestAccelZ = -9.81`, and
+`set_base_imu()` injects other values. The rest value's sign and the IMU axes
+relative to `base_link` are checked on the arm with `apps/base_imu_check`.
 
 ### `cartesian_types.h`
 

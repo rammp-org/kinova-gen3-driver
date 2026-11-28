@@ -12,6 +12,16 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+### Added
+
+- `JointFeedback::base_imu`: the arm base IMU (acceleration in m/s², angular
+  velocity in rad/s, base frame, plus a `valid` flag), passed through from the
+  cyclic feedback by `KortexTransport`; `SimTransport` reports the base at rest
+  and takes injected values (`set_base_imu`). Nothing in the control loop reads
+  it. For held-object stabilization in kinova-gen3-ros2.
+- `apps/base_imu_check` (KORTEX builds): a read-only check that the base IMU
+  updates while the arm is in low-level servoing.
+
 ## [2.0.0] — 2026-11-04
 
 A major release. Seven threads of work land together: one gains contract on every
