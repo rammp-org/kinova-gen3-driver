@@ -664,3 +664,108 @@ TEST(JointPosition, SpeedScaleShrinksTheRateCap) {
   for (int i = 0; i < kNumJoints; ++i) EXPECT_NEAR(c.position[i], (0.2 + 0.6) * 0.5 * 0.001, 1e-12);
   EXPECT_DOUBLE_EQ(m.params().max_ref_speed[0], 0.5) << "the configured cap is not rewritten";
 }
+
+// --- A joint already past its limit (the arm parks with joint 4 ~0.1 rad out). ---
+// The command must never step to the limit: it holds where the joint is, may move
+// inward, never outward. Joint index 3 is bounded in both test URDFs.
+
+namespace {
+struct PastLimit {
+  Dynamics dyn{URDF_PATH};
+  JointVec lo, hi;
+  PastLimit() { dyn.joint_limits(lo, hi); }
+};
+}  // namespace
+
+TEST(JointPosition, PastLimitAtEntryFirstCommandIsMeasured) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  JointFeedback fb;
+  fb.q = q0;
+  m.on_enter(fb);
+  JointCommand cmd;
+  m.compute(fb, 0.001, cmd);
+  EXPECT_DOUBLE_EQ(cmd.position[3], q0[3]) << "first command stepped toward the limit";
+  for (int k = 0; k < 100; ++k) m.compute(fb, 0.001, cmd);
+  EXPECT_DOUBLE_EQ(cmd.position[3], q0[3]);
+}
+
+TEST(JointPosition, PastLimitNeverMovesOutward) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  JointFeedback fb;
+  fb.q = q0;  // held: the arm does not follow
+  m.on_enter(fb);
+  JointVec target = q0;
+  target[3] = f.lo[3] - 0.34;
+  m.set_target(target);
+  JointCommand cmd;
+  for (int k = 0; k < 500; ++k) {
+    m.compute(fb, 0.001, cmd);
+    ASSERT_GE(cmd.position[3], q0[3]) << "moved outward at cycle " << k;
+  }
+}
+
+TEST(JointPosition, PastLimitFollowsTargetStillOutside) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  PerfectServo servo(m, q0);
+  JointVec target = q0;
+  target[3] = f.lo[3] - 0.04;  // a recovery sample, still outside the limit
+  m.set_target(target);
+  const double max_step = m.params().max_ref_speed[3] * 0.001;
+  double prev = q0[3];
+  for (int k = 0; k < 1000; ++k) {
+    servo.step();
+    ASSERT_LE(std::abs(servo.cmd.position[3] - prev), max_step + 1e-12) << "stepped at " << k;
+    prev = servo.cmd.position[3];
+  }
+  EXPECT_NEAR(servo.cmd.position[3], target[3], 1e-9) << "clamped to the limit instead";
+}
+
+TEST(JointPosition, PastLimitOnceInsideStaysInside) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  PerfectServo servo(m, q0);
+  JointVec target = q0;
+  target[3] = f.lo[3] + 0.5;
+  m.set_target(target);
+  int k = 0;
+  do servo.step();
+  while (servo.cmd.position[3] <= f.lo[3] + 0.01 && ++k < 10000);
+  ASSERT_GT(servo.cmd.position[3], f.lo[3]);
+  target[3] = f.lo[3] - 0.30;
+  m.set_target(target);
+  for (int n = 0; n < 2000; ++n) {
+    servo.step();
+    ASSERT_GE(servo.cmd.position[3], f.lo[3] - 1e-12) << "went back out at cycle " << n;
+  }
+  EXPECT_NEAR(servo.cmd.position[3], f.lo[3], 1e-9);
+}
+
+TEST(JointPosition, PastUpperLimitMirror) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.hi[3] + 0.10;
+  PerfectServo servo(m, q0);
+  JointVec target = q0;
+  target[3] = f.hi[3] + 0.34;
+  m.set_target(target);
+  for (int k = 0; k < 200; ++k) {
+    servo.step();
+    ASSERT_LE(servo.cmd.position[3], q0[3]);
+  }
+  target[3] = f.hi[3] + 0.04;
+  m.set_target(target);
+  for (int k = 0; k < 1000; ++k) servo.step();
+  EXPECT_NEAR(servo.cmd.position[3], target[3], 1e-9);
+}
