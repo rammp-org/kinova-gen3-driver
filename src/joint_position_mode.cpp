@@ -184,12 +184,20 @@ void JointPositionMode::compute(const JointFeedback& fb, double dt_s, JointComma
 
   for (int i = 0; i < kNumJoints; ++i) {
     const bool bounded = std::isfinite(p.q_lower[i]) && std::isfinite(p.q_upper[i]);
+    // The limits, widened to wherever the reference already is. A joint that
+    // starts past a limit (the arm parks with joint 4 ~0.1 rad out) is then held
+    // where it is instead of stepped onto the stop at full stiffness, and since
+    // the reference can only stay or move inward, the bounds shrink back to the
+    // limits and never widen outward. Within the limits these ARE the limits.
+    const double lo = std::min(p.q_lower[i], q_ref_[i]);
+    const double hi = std::max(p.q_upper[i], q_ref_[i]);
 
-    // Clamp the TARGET into the software limits first, so the reference settles
-    // exactly on the stop instead of carrying a permanent standing error against
-    // an unreachable setpoint.
+    // Clamp the TARGET into those bounds first, so the reference settles exactly
+    // on the stop instead of carrying a permanent standing error against an
+    // unreachable setpoint, and a slow recovery trajectory that starts outside
+    // the limit is followed rather than cut short to the limit.
     double tgt = target[i];
-    if (bounded) tgt = std::clamp(tgt, p.q_lower[i], p.q_upper[i]);
+    if (bounded) tgt = std::clamp(tgt, lo, hi);
 
     // Rate limit. Continuous joints must take the SHORT way round: reference and
     // measurement both live in (-pi, pi], so a target on the far side of the wrap
@@ -215,8 +223,9 @@ void JointPositionMode::compute(const JointFeedback& fb, double dt_s, JointComma
     if (continuous_[i]) q_ref_[i] = wrap_to_pi(q_ref_[i]);
 
     // Final guard: whatever the leash did with the measured position, never
-    // command past a position limit.
-    if (bounded) q_ref_[i] = std::clamp(q_ref_[i], p.q_lower[i], p.q_upper[i]);
+    // command past a position limit, or further past one than the reference
+    // already was.
+    if (bounded) q_ref_[i] = std::clamp(q_ref_[i], lo, hi);
   }
 
   out.mode = ActuatorMode::kPosition;

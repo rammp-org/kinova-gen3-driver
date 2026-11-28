@@ -281,3 +281,22 @@ TEST(SimTransport, GravityModelReportsGravityInPositionMode) {
   t.exchange(vel, fb);
   EXPECT_TRUE(fb.tau.isApprox(10.0 * init.q - ext));
 }
+
+TEST(SimTransport, PositionTrackingFollowsCommand) {
+  JointFeedback init;
+  init.q = JointVec::Constant(0.2);
+  SimTransport sim(init);
+  JointCommand c;
+  c.mode = ActuatorMode::kPosition;
+  c.position = JointVec::Constant(0.5);
+  JointFeedback fb;
+  sim.exchange(c, fb);
+  EXPECT_NEAR(fb.q[0], 0.2, 1e-12) << "off by default";
+  sim.set_position_tracking(true);
+  sim.exchange(c, fb);
+  EXPECT_NEAR(fb.q[0], 0.5, 1e-12);
+  c.mode = ActuatorMode::kTorque;
+  c.position = JointVec::Constant(0.9);
+  sim.exchange(c, fb);
+  EXPECT_NEAR(fb.q[0], 0.5, 1e-12) << "a torque command never moves q";
+}

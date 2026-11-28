@@ -66,7 +66,8 @@ struct JointPositionParams {
 //   q_ref <- rate_limit(q_ref -> target)   bounded by max_ref_speed·dt
 //          -> leash to measured q          bounded by max_following_error
 //          -> wrapped (continuous joints)  kept in (-pi, pi] like the feedback
-//          -> clamped to the position limits
+//          -> clamped to the position limits, widened to wherever the reference
+//             already is: a joint past a limit is held, may move inward, never out
 //
 // Tradeoff against JointImpedanceMode: there is no compliance whatsoever. The
 // arm will not yield to contact, it will push through it until the actuator
