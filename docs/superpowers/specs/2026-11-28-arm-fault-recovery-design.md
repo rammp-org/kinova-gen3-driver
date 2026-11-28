@@ -1,6 +1,6 @@
 # Arm fault recovery: a "Recover arm" button and the driver pieces behind it
 
-Date: 2026-11-28. Status: design approved 2026-11-28; handed off for planning and implementation.
+Date: 2026-11-28. Status: design approved 2026-11-28; implemented on driver `feat/arm-fault-recovery` (plan: `docs/superpowers/plans/2026-11-28-arm-fault-recovery.md`).
 Tracks: rammp-org/rammp-deployments#147. Supersedes the open design in driver#116 (and #87).
 Depends on: rammp-org/rammp-orchestrator#9.
 
