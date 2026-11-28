@@ -29,6 +29,11 @@ SimTransport::SimTransport(const JointFeedback& initial, int latency_us)
   // was added to kill.
   state_.gripper.present = true;
   tau_ext_.store(JointVec::Zero());
+  BaseImu rest;
+  rest.accel = Eigen::Vector3d(0.0, 0.0, kRestAccelZ);
+  rest.valid = true;
+  base_imu_.store(rest);
+  base_imu_seen_ = rest;
 }
 
 void SimTransport::connect() {
@@ -106,6 +111,9 @@ void SimTransport::report_wrapped(JointFeedback& fb) {
   JointVec ext;
   if (tau_ext_.load(ext)) tau_ext_seen_ = ext;
   fb.tau -= tau_ext_seen_;
+  BaseImu imu;
+  if (base_imu_.load(imu)) base_imu_seen_ = imu;
+  fb.base_imu = base_imu_seen_;
   fb.fault = state_.fault || arm_fault_;
   fb.low_level = low_level_fb_;
   for (int i = 0; i < kNumJoints; ++i) fb.q[i] = wrap_to_pi(fb.q[i]);

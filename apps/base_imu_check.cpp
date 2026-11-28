@@ -33,12 +33,16 @@ int main(int argc, char** argv) {
   double seconds = 10.0, hz = 100.0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a == "--ip" && i + 1 < argc) ip = argv[++i];
-    else if (a == "--seconds" && i + 1 < argc) seconds = std::stod(argv[++i]);
-    else if (a == "--hz" && i + 1 < argc) hz = std::stod(argv[++i]);
+    if (a == "--ip" && i + 1 < argc)
+      ip = argv[++i];
+    else if (a == "--seconds" && i + 1 < argc)
+      seconds = std::stod(argv[++i]);
+    else if (a == "--hz" && i + 1 < argc)
+      hz = std::stod(argv[++i]);
   }
   if (ip.empty() || hz <= 0.0 || hz > 200.0 || seconds <= 0.0) {
-    std::fprintf(stderr, "usage: base_imu_check --ip <arm ip> [--seconds 10] [--hz 100 (max 200)]\n");
+    std::fprintf(stderr,
+                 "usage: base_imu_check --ip <arm ip> [--seconds 10] [--hz 100 (max 200)]\n");
     return 2;
   }
 
@@ -82,8 +86,8 @@ int main(int argc, char** argv) {
   router.SetActivationStatus(false);
   udp.disconnect();
 
-  std::printf("samples %zu, errors %d, feedback frame_id %u -> %u\n", s.size(), errors,
-              first_frame, last_frame);
+  std::printf("samples %zu, errors %d, feedback frame_id %u -> %u\n", s.size(), errors, first_frame,
+              last_frame);
   std::printf("base active_state:");
   for (const auto& [name, n] : states) std::printf(" %s x%d", name.c_str(), n);
   std::printf("\n");
@@ -123,8 +127,8 @@ int main(int argc, char** argv) {
   const double an = std::sqrt(mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]);
   std::printf("|mean acc| = %.4f (9.81 => m/s^2, 1.0 => g)\n", an);
   if (an > 0)
-    std::printf("mean acc direction (IMU frame) = [%.3f, %.3f, %.3f]\n", mean[0] / an,
-                mean[1] / an, mean[2] / an);
+    std::printf("mean acc direction (IMU frame) = [%.3f, %.3f, %.3f]\n", mean[0] / an, mean[1] / an,
+                mean[2] / an);
   std::printf("VERDICT: %s\n", live ? "LIVE (every channel changes between polls)"
                                     : "STALE OR DEAD (a channel rarely changes; see 'changed')");
   return live ? 0 : 1;

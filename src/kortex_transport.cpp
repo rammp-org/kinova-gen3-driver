@@ -183,6 +183,14 @@ struct KortexTransport::Impl {
     }
     fb.fault = fault;
     fb.low_level = base.active_state() == k_api::Common::ARMSTATE_SERVOING_LOW_LEVEL;
+    // The base IMU, in the base frame. Acceleration as reported (m/s^2); angular
+    // velocity arrives in deg/s and is converted here, the one unit boundary.
+    fb.base_imu.accel = Eigen::Vector3d(base.imu_acceleration_x(), base.imu_acceleration_y(),
+                                        base.imu_acceleration_z());
+    fb.base_imu.gyro = Eigen::Vector3d(base.imu_angular_velocity_x(), base.imu_angular_velocity_y(),
+                                       base.imu_angular_velocity_z()) *
+                       kDeg2Rad;
+    fb.base_imu.valid = fb.base_imu.accel.allFinite() && fb.base_imu.gyro.allFinite();
     // Gripper feedback from the interconnect. A robot with no interconnect gripper
     // reports zero motors -- record that as ABSENT rather than leaving position at 0,
     // which is indistinguishable from an attached, fully-open gripper.

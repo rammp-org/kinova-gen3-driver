@@ -1,6 +1,8 @@
 #include "kinova_lowlevel/sim_transport.h"
 
 #include <gtest/gtest.h>
+
+#include "kinova_lowlevel/feedback_tap.h"
 using namespace kinova;
 TEST(SimTransport, EchoesStateAndAdvancesFrame) {
   JointFeedback init;
@@ -280,4 +282,44 @@ TEST(SimTransport, GravityModelReportsGravityInPositionMode) {
   t.set_external_torque(ext);
   t.exchange(vel, fb);
   EXPECT_TRUE(fb.tau.isApprox(10.0 * init.q - ext));
+}
+
+// Base IMU pass-through (held-object stabilization). At rest the sim reports
+// gravity along the base's up axis, in the sign KORTEX is expected to use
+// (to be confirmed on the arm by apps/base_imu_check): accel = (0, 0, -9.81).
+TEST(SimTransport, BaseImuDefaultsToRest) {
+  SimTransport t(JointFeedback{});
+  JointCommand c;
+  JointFeedback fb;
+  t.exchange(c, fb);
+  EXPECT_TRUE(fb.base_imu.valid);
+  EXPECT_DOUBLE_EQ(fb.base_imu.accel.x(), 0.0);
+  EXPECT_DOUBLE_EQ(fb.base_imu.accel.y(), 0.0);
+  EXPECT_DOUBLE_EQ(fb.base_imu.accel.z(), SimTransport::kRestAccelZ);
+  EXPECT_TRUE(fb.base_imu.gyro.isZero());
+}
+
+TEST(SimTransport, BaseImuInjectionReachesFeedbackAndSnapshot) {
+  SimTransport t(JointFeedback{});
+  Seqlock<JointFeedback> snap;
+  FeedbackTap tap(t, snap);
+  BaseImu imu;
+  imu.accel = Eigen::Vector3d(1.5, -0.25, -9.7);
+  imu.gyro = Eigen::Vector3d(0.01, 0.02, -0.03);
+  imu.valid = true;
+  t.set_base_imu(imu);
+  JointCommand c;
+  JointFeedback fb;
+  tap.exchange(c, fb);
+  EXPECT_TRUE(fb.base_imu.accel.isApprox(imu.accel));
+  EXPECT_TRUE(fb.base_imu.gyro.isApprox(imu.gyro));
+  JointFeedback snapped;
+  ASSERT_TRUE(snap.load(snapped));
+  EXPECT_TRUE(snapped.base_imu.valid);
+  EXPECT_TRUE(snapped.base_imu.accel.isApprox(imu.accel));
+  // receive() reports it too (send/receive split path).
+  imu.valid = false;
+  t.set_base_imu(imu);
+  t.receive(fb);
+  EXPECT_FALSE(fb.base_imu.valid);
 }

@@ -69,6 +69,11 @@ class SimTransport : public Transport {
   // Teleport the arm (a move made while the driver was not commanding). Call only
   // while nothing is running the transport.
   void set_joint_positions(const JointVec& q) { state_.q = q; }
+  // The base IMU the feedback reports. Starts at rest: kRestAccelZ along the
+  // base's z axis, zero rate, valid. Lock-free (a Seqlock); one test thread may
+  // call it while the loop runs.
+  static constexpr double kRestAccelZ = -9.81;
+  void set_base_imu(const BaseImu& imu) { base_imu_.store(imu); }
   // Call counts.
   std::atomic<int> connects{0}, low_level_entries{0}, releases{0}, shutdowns{0}, clears{0};
 
@@ -88,5 +93,7 @@ class SimTransport : public Transport {
   std::function<void(const JointVec&, JointVec&)> gravity_;
   Seqlock<JointVec> tau_ext_;
   JointVec tau_ext_seen_ = JointVec::Zero();  // last whole read: a torn one keeps it
+  Seqlock<BaseImu> base_imu_;
+  BaseImu base_imu_seen_{};  // last whole read, as tau_ext_seen_
 };
 }  // namespace kinova

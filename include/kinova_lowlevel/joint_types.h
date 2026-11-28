@@ -14,6 +14,18 @@ using JointMat = Eigen::Matrix<double, kNumJoints, kNumJoints>;
 
 enum class ActuatorMode : uint8_t { kPosition, kVelocity, kTorque, kCurrent };
 
+// The arm base's IMU, in the arm base frame (arm_base_link; the axes are checked
+// on the arm and recorded in docs/reference/api.md). accel is the value KORTEX
+// reports, in m/s^2, unchanged: no sign flip, no gravity removed. gyro is
+// converted to rad/s at the Transport boundary. valid is false when the
+// transport has no IMU or a value is not finite. Plain fixed-size fields: copied
+// with the rest of JointFeedback every cycle, nothing allocated.
+struct BaseImu {
+  Eigen::Vector3d accel = Eigen::Vector3d::Zero();  // m/s^2
+  Eigen::Vector3d gyro = Eigen::Vector3d::Zero();   // rad/s
+  bool valid = false;
+};
+
 struct JointFeedback {
   JointVec q = JointVec::Zero();
   JointVec qd = JointVec::Zero();
@@ -30,6 +42,7 @@ struct JointFeedback {
   // true so a transport with no notion of servoing modes reads as healthy.
   bool low_level = true;
   GripperFeedback gripper{};
+  BaseImu base_imu{};
 };
 
 struct JointCommand {
