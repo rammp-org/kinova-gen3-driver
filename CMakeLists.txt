@@ -124,7 +124,8 @@ set(KINOVA_LIB_SOURCES
     src/interface/arbiter.cpp
     src/interface/streaming_session.cpp
     src/interface/gains.cpp
-    src/interface/contact.cpp)
+    src/interface/contact.cpp
+    src/interface/joint_limits.cpp)
 if(KINOVA_ENABLE_KORTEX)
     list(APPEND KINOVA_LIB_SOURCES src/kortex_transport.cpp)
 endif()
@@ -416,6 +417,7 @@ add_executable(unit_tests
     tests/interface/trajectory_executor_test.cpp
     tests/interface/execution_integration_test.cpp
     tests/interface/supervisor_test.cpp
+    tests/interface/joint_limits_test.cpp
     tests/interface/arbiter_test.cpp
     tests/interface/streaming_session_test.cpp
     tests/interface/gains_test.cpp
