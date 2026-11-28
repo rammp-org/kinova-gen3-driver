@@ -220,8 +220,8 @@ class Supervisor : public CommandSink,
   void apply_impedance_gains(const ImpedanceGains& s);
   // Joint limits; see recover_joint_limits(). Sampler-only unless noted.
   void settle_goal(const GoalId& id, bool recovery, const TrajectoryResult& r);
-  void arm_limits_check();  // any thread
-  void check_limits(const JointVec& q);
+  void arm_limits_check();                 // any thread
+  bool check_limits(const JointVec& q);    // false: not evaluated (a recovery is queued)
   bool queue_recovery(const JointVec& q);  // any thread; false unless kOutOfLimits
   void finish_recovery();
   void set_limits_locked(const JointVec& overshoot);  // caller holds limits_mtx_
@@ -359,7 +359,7 @@ class Supervisor : public CommandSink,
   std::atomic<bool> limits_check_pending_{false};
   std::atomic<uint32_t> limits_check_after_{0};
   // The startup jog: only the first check of the process, and not once the link has
-  // faulted or a contact stop been cleared before it.
+  // faulted, a contact stop been cleared, or a goal or stream started before it.
   std::atomic<bool> startup_jog_eligible_{true};
   bool active_recovery_ = false;  // sampler-only: the active goal is a recovery
 

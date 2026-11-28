@@ -368,3 +368,21 @@ TEST(JointLimitsSupervisor, NoJogAfterFaultClear) {
   EXPECT_EQ(f.sup.joint_limits_status().state, JointLimitsState::kOutOfLimits);
   EXPECT_NEAR(f.q()[kJ], -2.76, 1e-9);
 }
+
+// The state lags a run start by a few ms (the check waits for fresh feedback). In
+// that gap the refusals read measured q directly, so nothing starts with a joint out.
+// Here the sampler never runs (no start()), so the state never leaves kWithin.
+TEST(JointLimitsSupervisor, RefusedOnMeasuredQBeforeTheFirstCheck) {
+  Fix f(q_with(-2.86));
+  JointFeedback fb;
+  f.tap.receive(fb);  // publishes the measured q into the snapshot
+  ASSERT_EQ(f.sup.joint_limits_status().state, JointLimitsState::kWithin);
+  const std::string why =
+      "joint 4 is 0.200 rad past its lower limit; call /recover_joint_limits";
+  EXPECT_EQ(f.sup.on_trajectory_goal(position_goal(fb.q)), GoalResponse::kReject);
+  StreamOpenRequest r;
+  r.timeout_s = 0.5;
+  const StreamOpenResult so = f.sup.on_stream_open(r);
+  EXPECT_FALSE(so.accepted);
+  EXPECT_EQ(so.message, why);
+}

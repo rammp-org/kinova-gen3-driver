@@ -341,10 +341,12 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
     }
     // 0e) joint limits, on feedback newer than the moment the check was asked for, and
     //     only at rest: no goal running, no stream open, the link up, nothing latched.
+    //     Cleared BEFORE the read, so a request landing meanwhile is re-run, not lost.
     if (limits_check_pending_.load() && ready_.load() && !contact_latched() && !have_active &&
         !stream_open_.load() && snap_.version() != limits_check_after_.load()) {
+      limits_check_pending_.store(false);
       JointFeedback fb;
-      if (snap_.load(fb)) check_limits(fb.q);
+      if (!snap_.load(fb) || !check_limits(fb.q)) limits_check_pending_.store(true);
     }
     // 1) drain inbox (only this thread touches traj_)
     for (;;) {
@@ -421,7 +423,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         TrajectoryResult r;
         r.error_code = result_code::kInvalidGoal;
         r.error_string = "a streaming session opened before this goal could start";
-        action_.settle(in.id, r);
+        settle_goal(in.id, in.recovery, r);
         continue;
       }
       // Second-layer guard on the mode enum. on_trajectory_goal refuses kVelocity
@@ -434,7 +436,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         TrajectoryResult r;
         r.error_code = result_code::kInvalidGoal;
         r.error_string = "trajectory execution supports position and impedance only";
-        action_.settle(in.id, r);
+        settle_goal(in.id, in.recovery, r);
         continue;
       }
       // Same second layer for the gains: this path is reachable without
@@ -449,7 +451,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         TrajectoryResult r;
         r.error_code = result_code::kInvalidGoal;
         r.error_string = "gains failed validation at execution";
-        action_.settle(in.id, r);
+        settle_goal(in.id, in.recovery, r);
         continue;
       }
       // Rebind unless BOTH agree with the goal. A streaming session moves
@@ -476,7 +478,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         r.error_string =
             "queueing is disabled: wait for the active goal to finish, preempt it with "
             "LATEST_WINS, or send one goal through all waypoints";
-        action_.settle(in.id, r);
+        settle_goal(in.id, in.recovery, r);
         continue;
       }
       // Second layer under on_trajectory_goal's timestamp check, also ahead of
@@ -486,7 +488,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         r.error_code = result_code::kInvalidGoal;
         r.error_string =
             "waypoint timestamps must be finite and at least kMinSegmentSpanSec (10 ns) apart";
-        action_.settle(in.id, r);
+        settle_goal(in.id, in.recovery, r);
         continue;
       }
       if (in.goal.control_mode != traj_bound_kind_ ||
@@ -496,7 +498,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
           TrajectoryResult r;
           r.error_code = result_code::kInvalidGoal;
           r.error_string = "mode change while a trajectory is in flight";
-          action_.settle(in.id, r);
+          settle_goal(in.id, in.recovery, r);
           continue;
         }
         if (in.goal.control_mode == ControlModeKind::kImpedance) {
@@ -556,6 +558,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         active_id = in.id;
         have_active = true;
         active_recovery_ = in.recovery;
+        if (!in.recovery) startup_jog_eligible_.store(false);  // no unprompted motion after work
         in_flight_.store(true);
       } else {
         // kLatestWins (kQueue behind an active goal was refused above):
@@ -1017,7 +1020,8 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   // The session exists from here on: its gains become the live tuning now,
   // before any setpoint can land (stream_open_ below is what admits them).
   if (r.control_mode == ControlModeKind::kImpedance) apply_impedance_gains(r.gains);
-  stream_open_.store(true);  // marked LAST
+  startup_jog_eligible_.store(false);  // work has started: no unprompted motion after it
+  stream_open_.store(true);            // marked LAST
   return res;
 }
 
@@ -1150,19 +1154,19 @@ void Supervisor::set_limits_locked(const JointVec& overshoot) {
   limits_.message = out_of_limits_message(overshoot);
 }
 
-void Supervisor::check_limits(const JointVec& q) {
+bool Supervisor::check_limits(const JointVec& q) {
   {
     std::lock_guard<std::mutex> l(limits_mtx_);
     // Queued, not yet drained: its end re-sets the state, and the check stays due.
-    if (limits_.state == JointLimitsState::kRecovering) return;
+    if (limits_.state == JointLimitsState::kRecovering) return false;
     set_limits_locked(limit_overshoot(q, q_lower_, q_upper_));
   }
-  limits_check_pending_.store(false);
   const bool jog = startup_jog_eligible_.exchange(false);
   const JointVec o = limit_overshoot(q, q_lower_, q_upper_);
-  if (!any_out(o) || !jog || estopped()) return;
-  if (o.cwiseAbs().maxCoeff() > kStartupJogMax) return;  // waits for the button
+  if (!any_out(o) || !jog || estopped()) return true;
+  if (o.cwiseAbs().maxCoeff() > kStartupJogMax) return true;  // waits for the button
   queue_recovery(q);
+  return true;
 }
 
 bool Supervisor::queue_recovery(const JointVec& q) {
@@ -1192,8 +1196,15 @@ void Supervisor::finish_recovery() {
 
 std::optional<std::string> Supervisor::limits_refusal() {
   const JointLimitsStatus s = joint_limits_status();
-  if (s.state == JointLimitsState::kWithin) return std::nullopt;
-  return s.message;
+  if (s.state != JointLimitsState::kWithin) return s.message;
+  // The state can lag a run start by a few ms (the check waits for fresh feedback),
+  // so the latest measured q is checked too: nothing starts with a joint out.
+  JointFeedback fb;
+  if (!snap_.load(fb)) return std::nullopt;
+  const JointVec o = limit_overshoot(fb.q, q_lower_, q_upper_);
+  if (!any_out(o)) return std::nullopt;
+  arm_limits_check();  // let the sampler catch the state up
+  return out_of_limits_message(o);
 }
 
 JointLimitsStatus Supervisor::joint_limits_status() {
