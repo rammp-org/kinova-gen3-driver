@@ -28,7 +28,9 @@ JointVec limit_overshoot(const JointVec& q, const JointVec& lo, const JointVec& 
   return o;
 }
 
-bool joint_out(const JointVec& overshoot, int i) { return std::abs(overshoot[i]) > kLimitTolerance; }
+bool joint_out(const JointVec& overshoot, int i) {
+  return std::abs(overshoot[i]) > kLimitTolerance;
+}
 
 bool any_out(const JointVec& overshoot) {
   for (int i = 0; i < kNumJoints; ++i)

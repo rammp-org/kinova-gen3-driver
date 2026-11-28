@@ -94,6 +94,7 @@ void Supervisor::start() {
   active_mode_kind_.store(ControlModeKind::kPosition);
   traj_bound_kind_ = ControlModeKind::kPosition;
   t0_ = clock::now();  // origin for every session/expiry stamp
+  arm_limits_check();  // a run start (with no ArmLink, the only one)
   running_.store(true);
   sampler_ = std::thread([this] { sampler_loop(); });
   pump_ = std::thread([this] { pump_loop(); });
@@ -223,7 +224,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       TrajectoryResult r;
       r.error_code = halt_result_code(hr);
       r.error_string = halt_reason_string(hr);
-      if (have_active) action_.settle(active_id, r);
+      if (have_active) settle_goal(active_id, active_recovery_, r);
       // A goal this thread started while the link was dropping may have requested
       // its own mode after on_link_state lined position up. The next run must
       // still adopt position, so line it up again. Keyed on readiness, not on hr:
@@ -243,7 +244,9 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       traj_.emplace(sink ? *sink : static_cast<kinova::JointTargetSink&>(pos_), continuous_);
       traj_bound_kind_ = k;
       have_active = false;
+      active_recovery_ = false;
       in_flight_.store(false);
+      arm_limits_check();  // back to the idle hold
       JointFeedback fb;
       const bool ok = snap_.load(fb);
       q_meas = sampled_q(ok, fb.q, q_meas);  // never inject a phantom zero here of all places
@@ -336,6 +339,13 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         imp_.set_joint_target(t);
       }
     }
+    // 0e) joint limits, on feedback newer than the moment the check was asked for, and
+    //     only at rest: no goal running, no stream open, the link up, nothing latched.
+    if (limits_check_pending_.load() && ready_.load() && !contact_latched() && !have_active &&
+        !stream_open_.load() && snap_.version() != limits_check_after_.load()) {
+      JointFeedback fb;
+      if (snap_.load(fb)) check_limits(fb.q);
+    }
     // 1) drain inbox (only this thread touches traj_)
     for (;;) {
       Inbound in;
@@ -349,10 +359,12 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         TrajectoryResult r;
         r.error_code = halt_result_code(in.why);
         r.error_string = halt_reason_string(in.why);
-        action_.settle(in.id, r);
+        settle_goal(in.id, in.recovery, r);
         continue;
       }
       if (in.cancel) {
+        // A recovery belongs to no client, so no client's cancel ends it.
+        if (active_recovery_) continue;
         // Abort the active goal and reset the executor to idle; the mode keeps
         // commanding its last reference, so the arm holds where it was.
         if (have_active) {
@@ -366,6 +378,37 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         traj_bound_kind_ = k;
         have_active = false;
         in_flight_.store(false);
+        arm_limits_check();  // back to the idle hold
+        continue;
+      }
+      if (in.recovery) {
+        // Gated again: an e-stop, a trip or a drop can land between the accept and now.
+        JointFeedback fb;
+        const bool ok = snap_.load(fb);
+        have_q_meas = have_q_meas || ok;
+        q_meas = sampled_q(ok, fb.q, q_meas);
+        if (!ready_.load() || contact_latched() || estopped() || !have_q_meas) {
+          finish_recovery();
+          continue;
+        }
+        // Built from measured q now, so only the joints still out move and the
+        // first sample is where the arm is.
+        in.goal = TrajectoryGoal{};
+        in.goal.trajectory = recovery_trajectory(q_meas, q_lower_, q_upper_);
+        if (in.goal.trajectory.points.empty()) {
+          finish_recovery();
+          continue;
+        }
+        in.goal.control_mode = ControlModeKind::kPosition;
+        in.goal.preemption = Preemption::kLatestWins;
+        in.goal.path_tolerance = JointVec::Constant(kRecoveryPathTolerance);
+      } else if (const auto why = limits_refusal()) {
+        // ACCEPTed before the limits check found a joint out (on_trajectory_goal
+        // refuses it from then on).
+        TrajectoryResult r;
+        r.error_code = result_code::kInvalidGoal;
+        r.error_string = *why;
+        action_.settle(in.id, r);
         continue;
       }
       // A goal ACCEPTed before a stream opened, drained after. in_flight_ is set
@@ -487,7 +530,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
           TrajectoryResult r;
           r.error_code = halt_result_code(why);
           r.error_string = halt_reason_string(why);
-          action_.settle(in.id, r);
+          settle_goal(in.id, in.recovery, r);
           continue;
         }
       }
@@ -500,7 +543,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         r.error_string = sr == SubmitResult::kRejectedSpeedScale
                              ? "speed_scale outside [kMinSpeedScale, 1.0]: refused, not clamped"
                              : "rejected by executor";
-        action_.settle(in.id, r);
+        settle_goal(in.id, in.recovery, r);
         continue;
       }
       if (!have_active) {
@@ -512,6 +555,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
           apply_impedance_gains(in.goal.gains);
         active_id = in.id;
         have_active = true;
+        active_recovery_ = in.recovery;
         in_flight_.store(true);
       } else {
         // kLatestWins (kQueue behind an active goal was refused above):
@@ -519,8 +563,9 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         {
           TrajectoryResult r;
           r.error_code = result_code::kPreempted;
-          action_.settle(active_id, r);
+          settle_goal(active_id, active_recovery_, r);
         }
+        active_recovery_ = in.recovery;
         // The latest-wins goal takes over at the next cycle boundary: its
         // gains are the running tuning from here.
         if (in.goal.control_mode == ControlModeKind::kImpedance)
@@ -535,18 +580,22 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       have_q_meas = have_q_meas || ok;
       q_meas = sampled_q(ok, fb.q, q_meas);  // failed read -> reuse last-good q (no phantom zero)
       const ExecStatus st = traj_->tick(secs_since(t0), q_meas, speed);
-      TrajectoryFeedback fbk;
-      fbk.actual = q_meas;
-      fbk.fraction_complete = st.fraction;
-      action_.publish_feedback(active_id, fbk);
+      if (!active_recovery_) {
+        TrajectoryFeedback fbk;
+        fbk.actual = q_meas;
+        fbk.fraction_complete = st.fraction;
+        action_.publish_feedback(active_id, fbk);
+      }
       if (st.completed && have_active) {
         TrajectoryResult r;
         r.error_code = (st.error_code == ExecStatus::kPathToleranceViolated)
                            ? result_code::kPathToleranceViolated
                            : result_code::kSuccessful;
-        action_.settle(active_id, r);
+        settle_goal(active_id, active_recovery_, r);
         have_active = false;
+        active_recovery_ = false;
         in_flight_.store(false);
+        arm_limits_check();  // back to the idle hold
       }
     }
     std::this_thread::sleep_for(std::chrono::duration_cast<clock::duration>(period));
@@ -557,6 +606,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
 GoalResponse Supervisor::on_trajectory_goal(const TrajectoryGoal& g) {
   if (!ready_.load()) return GoalResponse::kReject;               // faulted or reconnecting
   if (contact_latched()) return GoalResponse::kReject;            // stopped on contact
+  if (limits_refusal()) return GoalResponse::kReject;             // a joint past a limit
   if (stream_open_.load()) return GoalResponse::kReject;          // a stream owns the arm
   if (g.trajectory.points.empty()) return GoalResponse::kReject;  // INVALID_GOAL
   // Non-finite stamps, or waypoints under kMinSegmentSpanSec apart.
@@ -618,9 +668,13 @@ CancelResponse Supervisor::on_trajectory_cancel(const CancelRequest& c) {
 // outage rather than where it was. Entering kRunning only re-admits work.
 void Supervisor::on_link_state(kinova::LinkState s) {
   if (s == kinova::LinkState::kRunning) {
+    arm_limits_check();  // a run start: checked on this run's first feedback
     ready_.store(true);
     return;
   }
+  // A fault before the first check rules the startup jog out: after a fault there
+  // is no unprompted motion.
+  if (s == kinova::LinkState::kFaulted) startup_jog_eligible_.store(false);
   if (!ready_.exchange(false)) return;  // already down: one halt per outage
   // Halt BEFORE recording the switch to position: close_stream() tears down the
   // stream's own (still recorded) mode -- its hold, its watchdog.
@@ -785,6 +839,8 @@ bool Supervisor::clear_contact() {
   exec_.request_mode(&pos_);
   contact_->request_clear();
   contact_cleared_.store(true);
+  startup_jog_eligible_.store(false);  // never an unprompted motion after a clear
+  arm_limits_check();                  // a run start
   return true;
 }
 ArmState Supervisor::on_query_state() {
@@ -846,6 +902,7 @@ StreamStatus Supervisor::on_query_stream() {
 StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   if (!ready_.load()) return {false, result_code::kStreamRejected, "arm not ready"};
   if (contact_latched()) return {false, result_code::kContactStop, kContactRefusal};
+  if (const auto why = limits_refusal()) return {false, result_code::kStreamRejected, *why};
   if (in_flight_.load())
     return {false, result_code::kStreamRejected, "a trajectory goal is in flight"};
   // The next three checks are DELIBERATELY duplicated in StreamingSession::open.
@@ -911,6 +968,8 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   // close. The executor ignores the switch while latched; clear_contact requests
   // position. Checked under the lock: a trip after this point closes the session.
   if (contact_latched()) return {false, result_code::kContactStop, kContactRefusal};
+  // And for a limits check that ran during the settle (a run start).
+  if (const auto why = limits_refusal()) return {false, result_code::kStreamRejected, *why};
   if (active_mode_kind_.load() != want)  // a goal or another open switched it meanwhile
     return {false, result_code::kStreamRejected, "the mode changed during the open; retry"};
   // One deadline, pushed into the mode so it can make the OUTPUT safe at 1 kHz
@@ -1018,6 +1077,7 @@ void Supervisor::close_stream(StreamCloseCause cause) {
   // the mode's target source is a joint target and no further solve can re-latch
   // it. Unconditional: pos_ owns the flag whichever mode was running.
   pos_.clear_ik_fault();
+  arm_limits_check();  // back to the idle hold
 }
 
 // Each setpoint admits through the session, then writes the sink DIRECTLY from this
@@ -1068,4 +1128,115 @@ void Supervisor::on_setpoint_twist(const TwistSetpoint& s) {
   else if (session_.control_mode() == ControlModeKind::kImpedance)
     stream_twist_cmd_ = s.twist;
 }
+
+// --- Joint limits --------------------------------------------------------------
+
+void Supervisor::settle_goal(const GoalId& id, bool recovery, const TrajectoryResult& r) {
+  if (recovery)
+    finish_recovery();
+  else
+    action_.settle(id, r);
+}
+
+void Supervisor::arm_limits_check() {
+  limits_check_after_.store(snap_.version());
+  limits_check_pending_.store(true);
+}
+
+void Supervisor::set_limits_locked(const JointVec& overshoot) {
+  limits_.overshoot = overshoot;
+  limits_.to_go.setZero();
+  limits_.state = any_out(overshoot) ? JointLimitsState::kOutOfLimits : JointLimitsState::kWithin;
+  limits_.message = out_of_limits_message(overshoot);
+}
+
+void Supervisor::check_limits(const JointVec& q) {
+  {
+    std::lock_guard<std::mutex> l(limits_mtx_);
+    // Queued, not yet drained: its end re-sets the state, and the check stays due.
+    if (limits_.state == JointLimitsState::kRecovering) return;
+    set_limits_locked(limit_overshoot(q, q_lower_, q_upper_));
+  }
+  limits_check_pending_.store(false);
+  const bool jog = startup_jog_eligible_.exchange(false);
+  const JointVec o = limit_overshoot(q, q_lower_, q_upper_);
+  if (!any_out(o) || !jog || estopped()) return;
+  if (o.cwiseAbs().maxCoeff() > kStartupJogMax) return;  // waits for the button
+  queue_recovery(q);
+}
+
+bool Supervisor::queue_recovery(const JointVec& q) {
+  {
+    std::lock_guard<std::mutex> l(limits_mtx_);
+    if (limits_.state != JointLimitsState::kOutOfLimits) return false;
+    const JointVec o = limit_overshoot(q, q_lower_, q_upper_);
+    recovery_target_ = recovery_target(q, q_lower_, q_upper_);
+    for (int i = 0; i < kinova::kNumJoints; ++i) recovery_moving_[i] = joint_out(o, i);
+    limits_.state = JointLimitsState::kRecovering;
+  }
+  Inbound in;
+  in.recovery = true;
+  std::lock_guard<std::mutex> l(q_mtx_);
+  inbox_.push_back(in);
+  return true;
+}
+
+void Supervisor::finish_recovery() {
+  JointFeedback fb;
+  const bool ok = snap_.load(fb);
+  std::lock_guard<std::mutex> l(limits_mtx_);
+  // A torn read keeps the overshoot from the last check: never a phantom zero posture.
+  set_limits_locked(ok ? limit_overshoot(fb.q, q_lower_, q_upper_) : limits_.overshoot);
+  ++limits_.recoveries_done;
+}
+
+std::optional<std::string> Supervisor::limits_refusal() {
+  const JointLimitsStatus s = joint_limits_status();
+  if (s.state == JointLimitsState::kWithin) return std::nullopt;
+  return s.message;
+}
+
+JointLimitsStatus Supervisor::joint_limits_status() {
+  JointFeedback fb;
+  bool ok = false;
+  for (int tries = 0; tries < 3 && !ok; ++tries) ok = snap_.load(fb);
+  std::lock_guard<std::mutex> l(limits_mtx_);
+  JointLimitsStatus s = limits_;
+  if (s.state == JointLimitsState::kRecovering) {
+    for (int i = 0; i < kinova::kNumJoints; ++i)
+      s.to_go[i] = (recovery_moving_[i] && ok) ? std::abs(recovery_target_[i] - fb.q[i]) : 0.0;
+    s.message = recovering_message(s.to_go, recovery_moving_);
+  }
+  return s;
+}
+
+RecoverResult Supervisor::recover_joint_limits() {
+  {
+    std::lock_guard<std::mutex> l(limits_mtx_);
+    if (limits_.state == JointLimitsState::kWithin)
+      return {false, "nothing to recover: every joint is within its limits"};
+    if (limits_.state == JointLimitsState::kRecovering)
+      return {false, "a recovery is already running"};
+  }
+  if (!ready_.load()) return {false, "arm not ready"};
+  if (contact_latched()) return {false, kContactRefusal};
+  if (estopped()) return {false, "e-stop engaged"};
+  JointFeedback fb;
+  if (!snap_.load(fb)) return {false, "no feedback this instant; try again"};
+  if (!queue_recovery(fb.q)) return {false, "nothing to recover: every joint is within its limits"};
+  std::array<bool, kinova::kNumJoints> moving;
+  {
+    std::lock_guard<std::mutex> l(limits_mtx_);
+    moving = recovery_moving_;
+  }
+  std::string joints;
+  int n = 0;
+  for (int i = 0; i < kinova::kNumJoints; ++i) {
+    if (!moving[i]) continue;
+    joints += (n++ ? ", " : "") + std::to_string(i + 1);
+  }
+  return {true, n == 1 ? "moving joint " + joints + " back inside its limits"
+                       : "moving joints " + joints + " back inside their limits"};
+}
+
 }  // namespace kinova::interface

@@ -418,6 +418,7 @@ add_executable(unit_tests
     tests/interface/execution_integration_test.cpp
     tests/interface/supervisor_test.cpp
     tests/interface/joint_limits_test.cpp
+    tests/interface/joint_limits_supervisor_test.cpp
     tests/interface/arbiter_test.cpp
     tests/interface/streaming_session_test.cpp
     tests/interface/gains_test.cpp
