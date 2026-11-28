@@ -75,11 +75,12 @@ struct Fix {
   }
   // Latest measured q; waits for the RT loop's first write (version 0 is the
   // default-constructed feedback, all zeros).
-  JointVec q() {
-    JointFeedback fb;
-    while (snap.version() == 0 || !snap.load(fb)) std::this_thread::sleep_for(100us);
-    return fb.q;
+  JointFeedback fb() {
+    JointFeedback out;
+    while (snap.version() == 0 || !snap.load(out)) std::this_thread::sleep_for(100us);
+    return out;
   }
+  JointVec q() { return fb().q; }
   bool wait_state(JointLimitsState s, std::chrono::milliseconds timeout) {
     const auto end = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < end) {
@@ -101,7 +102,9 @@ TrajectoryGoal position_goal(const JointVec& from) {
 
 // Polls measured q every 1 ms until `done` or the timeout and checks the recovery
 // envelope: joints other than kJ never move, kJ moves monotonically toward `inward`
-// (+1 for a lower-limit recovery), and no 20 ms window is faster than the bound.
+// (+1 for a lower-limit recovery), and no 50-cycle window is faster than the bound.
+// Windows are timed by the RT loop's frame counter (1 ms per frame), not this
+// thread's clock: a snapshot can be a cycle old at either end of a poll.
 struct Envelope {
   bool ok = true;
   std::string why;
@@ -111,11 +114,11 @@ Envelope watch(Fix& f, const JointVec& q0, double inward, std::function<bool()> 
   Envelope e;
   const auto end = std::chrono::steady_clock::now() + timeout;
   JointVec prev = q0;
-  JointVec win = q0;
-  auto win_t = std::chrono::steady_clock::now();
+  JointFeedback win = f.fb();
   while (std::chrono::steady_clock::now() < end && !done()) {
     std::this_thread::sleep_for(1ms);
-    const JointVec q = f.q();
+    const JointFeedback now = f.fb();
+    const JointVec& q = now.q;
     for (int i = 0; i < kNumJoints; ++i)
       if (i != kJ && std::abs(q[i] - q0[i]) > 1e-9) {
         e.ok = false;
@@ -125,16 +128,14 @@ Envelope watch(Fix& f, const JointVec& q0, double inward, std::function<bool()> 
       e.ok = false;
       e.why = "joint 4 moved outward";
     }
-    const auto now = std::chrono::steady_clock::now();
-    const double dt = std::chrono::duration<double>(now - win_t).count();
-    if (dt >= 0.02) {
-      if (std::abs(q[kJ] - win[kJ]) / dt > kRecoverySpeed * 1.05) {
+    if (now.frame_id >= win.frame_id + 50) {
+      const double dt = 0.001 * double(now.frame_id - win.frame_id);
+      const double v = std::abs(q[kJ] - win.q[kJ]) / dt;
+      if (v > kRecoverySpeed * 1.05) {
         e.ok = false;
-        e.why = "joint 4 faster than the recovery bound: " +
-                std::to_string(std::abs(q[kJ] - win[kJ]) / dt) + " rad/s";
+        e.why = "joint 4 faster than the recovery bound: " + std::to_string(v) + " rad/s";
       }
-      win = q;
-      win_t = now;
+      win = now;
     }
     prev = q;
   }
