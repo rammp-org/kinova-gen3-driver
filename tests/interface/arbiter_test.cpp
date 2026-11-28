@@ -525,3 +525,13 @@ TEST(Arbiter, GripperSetpointIsRefusedWhileEstopped) {
   arb.on_gripper_setpoint(s);
   EXPECT_EQ(sink.gripper_setpoints, 1);  // refused: the latch is what kDisabled does NOT bypass
 }
+
+TEST(Arbiter, EstoppedAccessorFollowsTheLatch) {
+  RecordingSink sink;
+  Arbiter arb{sink, sink, sink, ArbitrationMode::kEnforced, 1234};
+  EXPECT_FALSE(arb.estopped());
+  arb.estop();
+  EXPECT_TRUE(arb.estopped());
+  arb.estop_clear();
+  EXPECT_FALSE(arb.estopped());
+}
