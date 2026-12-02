@@ -57,6 +57,11 @@ void JointPositionMode::set_params(const JointPositionParams& p) noexcept {
   params_active_.store(next, std::memory_order_release);
 }
 
+void JointPositionMode::hold_reference() noexcept {
+  source_.store(TargetSource::kHold, std::memory_order_release);
+  wd_.bump();
+}
+
 void JointPositionMode::set_joint_target(const JointTarget& t) noexcept {
   const int next = 1 - ext_active_.load(std::memory_order_relaxed);
   ext_target_[next] = t.q;  // derivatives ignored: see the header note
@@ -173,6 +178,11 @@ void JointPositionMode::compute(const JointFeedback& fb, double dt_s, JointComma
         target = ik_faulted_.load(std::memory_order_relaxed) ? fb.q : ik_q_;
         break;
       }
+      case TargetSource::kHold:
+        target = q_ref_;
+        last_ik_ = IkResult{};
+        last_source_ = TargetSource::kHold;
+        break;
       case TargetSource::kEntry:
       default:
         target = entry_q_;

@@ -170,10 +170,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
   const auto t0 = clock::now();
   GoalId active_id{};
   bool have_active = false;
-  JointVec q_meas = JointVec::Zero();  // last-good measured q; reused when a snapshot read fails
-  bool have_q_meas = false;            // false until the FIRST successful snapshot read:
-                                       // q_meas is still the Zero initializer before that,
-                                       // and nothing downstream may treat it as a posture
+  JointVec q_meas = JointVec::Zero();  // last sample for trajectory tolerance and feedback
   auto last_tick = clock::now();       // for the compliant-velocity integration dt
   bool was_latched = false;            // the contact latch as of the last iteration
   // The global speed scale in force (#114). Starts AT the target, so a
@@ -246,10 +243,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       in_flight_.store(false);
       JointFeedback fb;
       const bool ok = snap_.load(fb);
-      q_meas = sampled_q(ok, fb.q, q_meas);  // never inject a phantom zero here of all places
-      // Torque's safe-stop is gravity-comp hold, already restored by close_stream()
-      // above -- it has no joint target to latch, so there is nothing to write.
-      if (sink) sink->set_target(q_meas);  // hold at MEASURED q, not the last reference
+      hold_joint_sink(k, ok, fb);
     }
     // 0b) lifecycle half of the streaming deadline. The mode has already made the
     //     OUTPUT safe at 1 kHz (its own watchdog); this closes the session, latches
@@ -281,59 +275,63 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
          session_.kind() == SetpointKind::kEeTwist)) {
       JointFeedback fb;
       const bool ok = snap_.load(fb);
-      have_q_meas = have_q_meas || ok;
-      q_meas = sampled_q(ok, fb.q, q_meas);  // the leash needs MEASURED q, never a phantom zero
       std::lock_guard<std::mutex> l(stream_mtx_);
       // Re-checked under the lock: a close that landed since the test above has
       // already latched the hold, and one more target would overwrite it. The
       // KIND and MODE are re-read too: a close-plus-reopen that both landed in
       // the gap would otherwise have this tick integrate the dead session's
       // stale command into a different-kind session (review finding).
-      // have_q_meas: before the FIRST good read, q_meas is the Zero
-      // initializer and the leash would drag the reference toward the zero
-      // posture (review finding) -- skip the tick, the mode keeps holding.
-      if (stream_open_.load() && have_q_meas &&
+      if (stream_open_.load() &&
           session_.control_mode() == ControlModeKind::kImpedance &&
           (session_.kind() == SetpointKind::kJointVelocity ||
            session_.kind() == SetpointKind::kEeTwist)) {
-        JointVec qd = JointVec::Zero();
-        if (session_.kind() == SetpointKind::kEeTwist) {
-          {
-            std::lock_guard<std::mutex> dl(dyn_mtx_);  // stream_mtx_ -> dyn_mtx_, never reversed
-            pump_dyn_.jacobian(q_meas, sampler_J_);
-          }
-          stream_dls_.solve(sampler_J_, q_meas, stream_twist_cmd_, stream_dls_params_, continuous_,
-                            qd);
+        if (!ok) {
+          hold_joint_sink(ControlModeKind::kImpedance, false, fb);
+          stream_q_seeded_ = false;
         } else {
-          qd = stream_qd_cmd_;
-        }
-        // Same cap the stiff velocity path runs: a wrong-units command gets
-        // scaled to the URDF rating, loudly bounded instead of silently
-        // integrated at whatever rate the leash lets it drag the arm.
-        kinova::limit_joint_velocity(v_max_, qd);
-        qd *= speed;  // global speed scale (#114), on the limited command as in the stiff path
-        const JointVec q_ref_prev = stream_q_ref_;
-        integrate_leashed_reference(stream_q_ref_, qd, tick_dt, q_meas, kinova::kVelocityRefMaxLead,
-                                    continuous_, q_lower_, q_upper_);
-        kinova::JointTarget t;
-        t.q = stream_q_ref_;
-        // Feed forward the rate the reference ACTUALLY advanced at, not the
-        // commanded one. In free motion they are equal (no pulsing: the mode
-        // holds this rate steady between writes). When the leash pins against
-        // a blocked arm the achieved rate goes to zero, and the damper term
-        // dies with it -- the commanded rate would keep a standing D*qd push
-        // on top of the leash-bounded spring for as long as the client
-        // streams, breaking the leash's "this bounds how hard the spring
-        // pushes" contract (review finding).
-        if (tick_dt > 0.0) {
-          for (int i = 0; i < kinova::kNumJoints; ++i) {
-            double step = stream_q_ref_[i] - q_ref_prev[i];
-            if (continuous_[i]) step = kinova::wrap_to_pi(step);
-            t.qd[i] = step / tick_dt;
+          if (!stream_q_seeded_) {
+            stream_q_ref_ = fb.q;
+            stream_q_seeded_ = true;
           }
+          JointVec qd = JointVec::Zero();
+          if (session_.kind() == SetpointKind::kEeTwist) {
+            {
+              std::lock_guard<std::mutex> dl(dyn_mtx_);  // stream_mtx_ -> dyn_mtx_, never reversed
+              pump_dyn_.jacobian(fb.q, sampler_J_);
+            }
+            stream_dls_.solve(sampler_J_, fb.q, stream_twist_cmd_, stream_dls_params_, continuous_,
+                              qd);
+          } else {
+            qd = stream_qd_cmd_;
+          }
+          // Same cap the stiff velocity path runs: a wrong-units command gets
+          // scaled to the URDF rating, loudly bounded instead of silently
+          // integrated at whatever rate the leash lets it drag the arm.
+          kinova::limit_joint_velocity(v_max_, qd);
+          qd *= speed;  // global speed scale (#114), on the limited command as in the stiff path
+          const JointVec q_ref_prev = stream_q_ref_;
+          integrate_leashed_reference(stream_q_ref_, qd, tick_dt, fb.q, kinova::kVelocityRefMaxLead,
+                                      continuous_, q_lower_, q_upper_);
+          kinova::JointTarget t;
+          t.q = stream_q_ref_;
+          // Feed forward the rate the reference ACTUALLY advanced at, not the
+          // commanded one. In free motion they are equal (no pulsing: the mode
+          // holds this rate steady between writes). When the leash pins against
+          // a blocked arm the achieved rate goes to zero, and the damper term
+          // dies with it -- the commanded rate would keep a standing D*qd push
+          // on top of the leash-bounded spring for as long as the client
+          // streams, breaking the leash's "this bounds how hard the spring
+          // pushes" contract (review finding).
+          if (tick_dt > 0.0) {
+            for (int i = 0; i < kinova::kNumJoints; ++i) {
+              double step = stream_q_ref_[i] - q_ref_prev[i];
+              if (continuous_[i]) step = kinova::wrap_to_pi(step);
+              t.qd[i] = step / tick_dt;
+            }
+          }
+          t.has_velocity = true;  // free feedforward: damp toward the achieved rate, not zero
+          imp_.set_joint_target(t);
         }
-        t.has_velocity = true;  // free feedforward: damp toward the achieved rate, not zero
-        imp_.set_joint_target(t);
       }
     }
     // 1) drain inbox (only this thread touches traj_)
@@ -532,7 +530,6 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
     if (traj_->is_active()) {
       JointFeedback fb;
       const bool ok = snap_.load(fb);  // sequence the read; don't rely on arg eval order
-      have_q_meas = have_q_meas || ok;
       q_meas = sampled_q(ok, fb.q, q_meas);  // failed read -> reuse last-good q (no phantom zero)
       const ExecStatus st = traj_->tick(secs_since(t0), q_meas, speed);
       TrajectoryFeedback fbk;
@@ -935,7 +932,11 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   if (want == ControlModeKind::kImpedance &&
       (r.kind == SetpointKind::kJointVelocity || r.kind == SetpointKind::kEeTwist)) {
     JointFeedback fb;
-    stream_q_ref_ = snap_.load(fb) ? fb.q : imp_.reference();
+    stream_q_seeded_ = snap_.load(fb);
+    if (stream_q_seeded_)
+      stream_q_ref_ = fb.q;
+    else
+      hold_joint_sink(want, false, fb);
     stream_qd_cmd_.setZero();
     stream_twist_cmd_.setZero();
   }
@@ -962,6 +963,16 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   return res;
 }
 
+void Supervisor::hold_joint_sink(ControlModeKind mode, bool fresh, const JointFeedback& fb) {
+  if (fresh) {
+    if (auto* sink = sink_for(mode)) sink->set_target(fb.q);
+  } else if (mode == ControlModeKind::kPosition) {
+    pos_.hold_reference();
+  } else if (mode == ControlModeKind::kImpedance) {
+    imp_.hold_reference();
+  }
+}
+
 void Supervisor::on_stream_close(const StreamCloseRequest&) {
   close_stream(StreamCloseCause::kClientRequest);
 }
@@ -982,21 +993,9 @@ void Supervisor::close_stream(StreamCloseCause cause) {
   // the session the lifecycle, so the teardown owns the hold. Written before the
   // disarm below so the mode never sees an un-held cycle.
   const ControlModeKind running = active_mode_kind_.load();
-  if (kinova::JointTargetSink* sink = sink_for(running)) {
-    JointFeedback fb;
-    const bool ok = snap_.load(fb);
-    if (!ok && !have_hold_q_) {
-      // FIRST close and a failed Seqlock read: there is no last-good q yet. Skipping
-      // the hold here is not an option -- position mode would disarm, un-stale, and
-      // slew back toward the last streamed setpoint AFTER the session closed. The
-      // running mode's own reference is always valid, so hold there instead.
-      stream_hold_q_ =
-          (running == ControlModeKind::kImpedance) ? imp_.reference() : pos_.reference();
-    }
-    stream_hold_q_ = sampled_q(ok, fb.q, stream_hold_q_);  // no phantom zero, ever
-    have_hold_q_ = true;
-    sink->set_target(stream_hold_q_);  // hold at MEASURED q
-  }
+  JointFeedback fb;
+  const bool ok = snap_.load(fb);
+  hold_joint_sink(running, ok, fb);
   // Velocity mode has no joint target to hold either, but unlike torque its
   // safe-stop is not "restore the default and let it ramp" -- it is zero velocity,
   // commanded directly, so a closed session can never leave the arm coasting on

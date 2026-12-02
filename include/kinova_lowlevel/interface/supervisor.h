@@ -180,6 +180,7 @@ class Supervisor : public CommandSink,
   // nullptr for the kinds that have no joint target (kTorque, kVelocity) so a
   // caller must decide what to do rather than silently writing into pos_.
   kinova::JointTargetSink* sink_for(ControlModeKind);
+  void hold_joint_sink(ControlModeKind, bool fresh, const JointFeedback&);
   // The pose-target sink a control mode kind owns, EXPLICIT for the same reason
   // sink_for is: an inline "impedance or else" ternary would recreate the exact
   // binary mapping sink_for's own comment records as having been wrong before.
@@ -272,8 +273,6 @@ class Supervisor : public CommandSink,
   // gripper's set_target() against on_halt's release(). Backend/sampler threads
   // only -- never taken on the RT path, and never held across the mode settle.
   std::mutex stream_mtx_;
-  JointVec stream_hold_q_ = JointVec::Zero();   // last-good measured q for the teardown hold
-  bool have_hold_q_ = false;                    // false until the first successful snapshot read
   std::chrono::steady_clock::time_point t0_{};  // time origin for session stamps; set in start()
 
   // Compliant velocity/twist sessions (#63). The backend thread only STORES the
@@ -283,6 +282,7 @@ class Supervisor : public CommandSink,
   // backend write would put two writers on one single-writer double buffer.
   // All three are guarded by stream_mtx_ (seeded at open, read/advanced by the
   // sampler tick, overwritten by setpoints).
+  bool stream_q_seeded_ = false;  // under stream_mtx_
   JointVec stream_q_ref_ = JointVec::Zero();   // integrated reference configuration
   JointVec stream_qd_cmd_ = JointVec::Zero();  // latest joint-velocity command
   kinova::Vector6 stream_twist_cmd_ = kinova::Vector6::Zero();  // latest EE twist command

@@ -24,6 +24,16 @@
 using namespace kinova;
 using namespace kinova::interface;
 
+namespace kinova {
+struct SeqlockTestAccess {
+  // These tests drive compute() manually and leave the transport writer stopped.
+  // An odd sequence models a writer paused in the middle of a publication.
+  static void block_reads(Seqlock<JointFeedback>& snap) {
+    snap.seq_.fetch_or(1u, std::memory_order_release);
+  }
+};
+}  // namespace kinova
+
 TEST(ValueTypes, DefaultsAndResultCodes) {
   TrajectoryGoal g;  // default-constructs
   g.control_mode = ControlModeKind::kPosition;
@@ -575,6 +585,77 @@ TEST(SupervisorSampler, ReusesLastGoodQOnFailedSnapshotRead) {
 // ---------------------------------------------------------------------------
 // Halt path: settle everything ACCEPTed, then hold where the arm actually is.
 // ---------------------------------------------------------------------------
+
+TEST(Supervisor, FailedHaltReadHoldsPositionBeforeFirstSample) {
+  SupFix f;
+  f.sup.start();
+  const JointFeedback entry = make_feedback(0.4);
+  f.pos.on_enter(entry);
+  SeqlockTestAccess::block_reads(f.snap);
+  JointFeedback unavailable;
+  ASSERT_FALSE(f.snap.load(unavailable));
+  f.sup.on_halt(HaltReason::kEmergencyStop);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  f.sup.stop();
+
+  JointCommand out;
+  f.pos.compute(entry, 0.001, out);
+  EXPECT_TRUE(out.position.isApprox(entry.q));
+}
+
+TEST(Supervisor, FailedSecondStreamCloseHoldsCurrentPositionReference) {
+  SupFix f;
+  f.sup.start();
+  StreamOpenRequest request;
+  request.control_mode = ControlModeKind::kPosition;
+  request.kind = SetpointKind::kJointPosition;
+  request.timeout_s = 1.0;
+  const auto first = make_feedback(0.1);
+  f.snap.store(first);
+  f.pos.on_enter(first);
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+  f.sup.on_stream_close({});
+
+  const auto second = make_feedback(0.4);
+  f.pos.on_enter(second);
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+  f.pos.set_target(JointVec::Constant(0.5));
+  JointCommand out;
+  f.pos.compute(second, 0.001, out);
+  const JointVec reference = out.position;
+  ASSERT_FALSE(reference.isApprox(second.q));
+
+  SeqlockTestAccess::block_reads(f.snap);
+  f.sup.on_stream_close({});
+  f.sup.stop();
+  for (int i = 0; i < 10; ++i) {
+    f.pos.compute(second, 0.001, out);
+    EXPECT_TRUE(out.position.isApprox(reference));
+  }
+}
+
+TEST(Supervisor, FailedCompliantStreamSeedAndTickKeepCyclicReference) {
+  SupFix f;
+  f.sup.start();
+  const auto entry = make_feedback(0.4);
+  f.imp.on_enter(entry);
+  auto older = make_feedback(0.1);
+  f.snap.store(older);
+  SeqlockTestAccess::block_reads(f.snap);
+
+  StreamOpenRequest request;
+  request.control_mode = ControlModeKind::kImpedance;
+  request.kind = SetpointKind::kJointVelocity;
+  request.timeout_s = 1.0;
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  f.sup.stop();
+
+  JointCommand out;
+  f.imp.compute(entry, 0.001, out);
+  EXPECT_TRUE(f.imp.reference().isApprox(entry.q));
+  EXPECT_TRUE(f.imp.last_ref_velocity().isZero());
+}
 
 TEST(Supervisor, HaltSettlesTheActiveGoalAsHalted) {
   SupFix f;

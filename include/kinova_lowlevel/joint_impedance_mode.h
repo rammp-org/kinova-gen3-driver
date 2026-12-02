@@ -96,6 +96,9 @@ class JointImpedanceMode : public ControlMode, public PoseTargetSink, public Joi
 
   // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
   // do not call these from another thread while the RT loop is running.
+  // Request a hold on the cyclic thread, which owns the current reference.
+  void hold_reference() noexcept;
+
   JointVec reference() const noexcept { return q_d_; }
   IkResult last_ik() const noexcept { return last_ik_; }
   // The damping actually applied last cycle, 2·zeta·sqrt(Kq·M_ii(q)). Worth

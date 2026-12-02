@@ -45,6 +45,7 @@ class Seqlock {
   }
 
  private:
+  friend struct SeqlockTestAccess;
   std::atomic<uint32_t> seq_{0};
   T data_{};
 };

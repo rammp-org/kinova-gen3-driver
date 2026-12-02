@@ -129,6 +129,9 @@ class JointPositionMode : public ControlMode, public JointTargetSink, public Pos
 
   // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
   // do not call these from another thread while the RT loop is running.
+  // Request a hold on the cyclic thread, which owns the current reference.
+  void hold_reference() noexcept;
+
   JointVec reference() const noexcept { return q_ref_; }
   IkResult last_ik() const noexcept { return last_ik_; }
 
@@ -155,7 +158,7 @@ class JointPositionMode : public ControlMode, public JointTargetSink, public Pos
   // Target source, selected by the most recent setter (single-writer, non-RT).
   // Named kEntry rather than kEntryPose because what is captured at entry is a
   // joint CONFIGURATION, not a pose.
-  enum class TargetSource : int { kEntry, kPose, kJoint };
+  enum class TargetSource : int { kEntry, kPose, kJoint, kHold };
   JointVec entry_q_ = JointVec::Zero();
   JointVec ext_target_[2];
   std::atomic<int> ext_active_{0};
