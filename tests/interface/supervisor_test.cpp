@@ -604,43 +604,55 @@ TEST(Supervisor, FailedHaltReadHoldsPositionBeforeFirstSample) {
 }
 
 TEST(Supervisor, FailedSecondStreamCloseHoldsCurrentPositionReference) {
-  SupFix f;
-  f.sup.start();
-  StreamOpenRequest request;
-  request.control_mode = ControlModeKind::kPosition;
-  request.kind = SetpointKind::kJointPosition;
-  request.timeout_s = 1.0;
-  const auto first = make_feedback(0.1);
-  f.snap.store(first);
-  f.pos.on_enter(first);
-  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
-  f.sup.on_stream_close({});
+  for (const bool watchdog : {false, true}) {
+    SCOPED_TRACE(watchdog ? "watchdog" : "explicit close");
+    SupFix f;
+    f.sup.start();
+    StreamOpenRequest request;
+    request.control_mode = ControlModeKind::kPosition;
+    request.kind = SetpointKind::kJointPosition;
+    request.timeout_s = 1.0;
+    const auto first = make_feedback(0.1);
+    f.snap.store(first);
+    f.pos.on_enter(first);
+    ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+    f.sup.on_stream_close({});
 
-  const auto second = make_feedback(0.4);
-  f.pos.on_enter(second);
-  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
-  f.pos.set_target(JointVec::Constant(0.5));
-  JointCommand out;
-  f.pos.compute(second, 0.001, out);
-  const JointVec reference = out.position;
-  ASSERT_FALSE(reference.isApprox(second.q));
-
-  SeqlockTestAccess::block_reads(f.snap);
-  f.sup.on_stream_close({});
-  f.sup.stop();
-  for (int i = 0; i < 10; ++i) {
+    const auto second = make_feedback(0.4);
+    f.pos.on_enter(second);
+    request.timeout_s = watchdog ? 0.05 : 1.0;
+    ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+    f.pos.set_target(JointVec::Constant(0.5));
+    JointCommand out;
     f.pos.compute(second, 0.001, out);
-    EXPECT_TRUE(out.position.isApprox(reference));
+    const JointVec reference = out.position;
+    ASSERT_FALSE(reference.isApprox(second.q));
+
+    SeqlockTestAccess::block_reads(f.snap);
+    if (watchdog) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      while (f.sup.stream_close_cause() != StreamCloseCause::kDeadlineExpired &&
+             std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      EXPECT_EQ(f.sup.stream_close_cause(), StreamCloseCause::kDeadlineExpired);
+    } else {
+      f.sup.on_stream_close({});
+    }
+    f.sup.stop();
+    for (int i = 0; i < 10; ++i) {
+      f.pos.compute(second, 0.001, out);
+      EXPECT_TRUE(out.position.isApprox(reference));
+    }
   }
 }
 
-TEST(Supervisor, FailedCompliantStreamSeedAndTickKeepCyclicReference) {
+TEST(Supervisor, FailedCompliantStreamSeedKeepsCyclicReference) {
   SupFix f;
   f.sup.start();
   const auto entry = make_feedback(0.4);
   f.imp.on_enter(entry);
-  auto older = make_feedback(0.1);
-  f.snap.store(older);
+  f.imp.set_target(JointVec::Constant(0.8));
+  f.snap.store(make_feedback(0.1));
   SeqlockTestAccess::block_reads(f.snap);
 
   StreamOpenRequest request;
@@ -648,12 +660,38 @@ TEST(Supervisor, FailedCompliantStreamSeedAndTickKeepCyclicReference) {
   request.kind = SetpointKind::kJointVelocity;
   request.timeout_s = 1.0;
   ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
   f.sup.stop();
 
   JointCommand out;
   f.imp.compute(entry, 0.001, out);
   EXPECT_TRUE(f.imp.reference().isApprox(entry.q));
+  EXPECT_TRUE(f.imp.last_ref_velocity().isZero());
+}
+
+TEST(Supervisor, FailedCompliantStreamTickKeepsCyclicReference) {
+  SupFix f;
+  f.sup.start();
+  const auto entry = make_feedback(0.4);
+  const auto older = make_feedback(0.1);
+  f.imp.on_enter(entry);
+  f.snap.store(older);
+
+  StreamOpenRequest request;
+  request.control_mode = ControlModeKind::kImpedance;
+  request.kind = SetpointKind::kJointVelocity;
+  request.timeout_s = 1.0;
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  JointCommand out;
+  f.imp.compute(entry, 0.001, out);
+  const auto reference = f.imp.reference();
+  ASSERT_FALSE(reference.isApprox(entry.q));
+
+  SeqlockTestAccess::block_reads(f.snap);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  f.sup.stop();
+  f.imp.compute(entry, 0.001, out);
+  EXPECT_TRUE(f.imp.reference().isApprox(reference));
   EXPECT_TRUE(f.imp.last_ref_velocity().isZero());
 }
 
