@@ -670,6 +670,46 @@ TEST(Supervisor, FailedSecondStreamCloseHoldsCurrentPositionReference) {
   }
 }
 
+// The same hold with the cyclic loop RUNNING: the request is published while
+// cycles are in flight and resolved by the RT thread. A position stream is
+// slewing toward a target it cannot reach (the sim arm stays at 0.4, so the
+// leash would park an un-held reference at 0.4 + max_following_error = 0.75).
+// The friend hook holds with a live writer: store() takes the odd sequence to
+// even only for the few nanoseconds of its own copy.
+TEST(Supervisor, FailedReadHoldsThePositionReferenceWithTheLoopRunning) {
+  for (const bool halt : {false, true}) {
+    SCOPED_TRACE(halt ? "halt" : "close");
+    SupFix f(0.4);
+    f.sup.start();
+    f.run_rt();
+    StreamOpenRequest request;
+    request.control_mode = ControlModeKind::kPosition;
+    request.kind = SetpointKind::kJointPosition;
+    request.timeout_s = 5.0;
+    ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+    EXPECT_EQ(f.sup.on_query_stream().snapshot_read_failures, 0u);
+    JointSetpoint sp;
+    sp.values = JointVec::Constant(1.0);
+    for (int i = 0; i < 5; ++i) {
+      f.sup.on_setpoint_joint_position(sp);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    SeqlockTestAccess::block_reads(f.snap);
+    if (halt)
+      f.sup.on_halt(HaltReason::kEmergencyStop);
+    else
+      f.sup.on_stream_close({});
+    // Long enough for an un-held reference to reach the leash from anywhere.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    EXPECT_GE(f.sup.on_query_stream().snapshot_read_failures, 1u);  // counted
+    f.sup.stop();
+    f.teardown();
+    const double held = f.sim.last_command().position[0];
+    EXPECT_GT(held, 0.405);  // not the measured joints, and not the zero posture
+    EXPECT_LT(held, 0.70);   // and it stopped: short of the leash
+  }
+}
+
 // An impedance trajectory is running and the reference has left the measured
 // joints (a real spring error) when the halt lands. No stream is open, so the
 // only hold is the sampler's, and the settled goal is its acknowledgment.

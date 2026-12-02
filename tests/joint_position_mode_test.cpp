@@ -381,6 +381,74 @@ TEST(JointPositionMode, StaleTargetFreezesTheReferenceAtMeasuredQ) {
   EXPECT_NEAR(m.reference()[0], fb.q[0], 1e-9);
 }
 
+// --- hold_reference() --------------------------------------------------------
+
+TEST(JointPositionMode, HoldReferenceStopsTheReferenceMidSlew) {
+  Dynamics dyn(URDF_PATH);
+  JointPositionParams p;
+  p.max_ref_speed.setConstant(1.0);
+  JointPositionMode m(dyn, p);
+  JointFeedback fb;
+  fb.q.setZero();
+  fb.qd.setZero();
+  m.on_enter(fb);
+  m.set_target(JointVec::Constant(0.5));
+  JointCommand out;
+  for (int i = 0; i < 10; ++i) m.compute(fb, 0.001, out);
+  const JointVec held = m.reference();
+  ASSERT_GT(held[0], 0.0);
+  ASSERT_LT(held[0], 0.5);  // mid-slew
+  m.hold_reference();
+  for (int i = 0; i < 50; ++i) {
+    m.compute(fb, 0.001, out);
+    EXPECT_TRUE(out.position.isApprox(held)) << "cycle " << i;  // zero step per cycle
+  }
+  m.set_target(JointVec::Constant(0.5));  // the hold is a target like any other
+  m.compute(fb, 0.001, out);
+  EXPECT_GT(m.reference()[0], held[0]);
+}
+
+TEST(JointPositionMode, HoldReferenceRequestedBeforeEntryIsDiscardedByOnEnter) {
+  Dynamics dyn(URDF_PATH);
+  JointPositionParams p;
+  p.max_ref_speed.setConstant(1.0);
+  JointPositionMode m(dyn, p);
+  JointFeedback fb;
+  fb.q.setZero();
+  fb.qd.setZero();
+  m.on_enter(fb);
+  m.set_target(JointVec::Constant(0.5));
+  JointCommand out;
+  for (int i = 0; i < 10; ++i) m.compute(fb, 0.001, out);
+  m.hold_reference();  // never seen by a cycle of the old run
+  JointFeedback later = fb;
+  later.q.setConstant(0.2);
+  m.on_enter(later);
+  for (int i = 0; i < 10; ++i) m.compute(later, 0.001, out);
+  EXPECT_TRUE(out.position.isApprox(later.q));  // entry hold at fresh feedback
+}
+
+TEST(JointPositionMode, HoldReferenceThenAStaleWatchdogFreezesAtMeasuredQ) {
+  Dynamics dyn(URDF_PATH);
+  JointPositionParams p;
+  p.max_ref_speed.setConstant(1.0);
+  p.cmd_timeout_s = 0.05;
+  JointPositionMode m(dyn, p);
+  JointFeedback fb;
+  fb.q.setZero();
+  fb.qd.setZero();
+  m.on_enter(fb);
+  m.set_target(JointVec::Constant(0.5));
+  JointCommand out;
+  for (int i = 0; i < 10; ++i) m.compute(fb, 0.001, out);
+  m.hold_reference();
+  m.compute(fb, 0.001, out);
+  const double held = m.reference()[0];
+  EXPECT_GT(held, 0.0);
+  for (int i = 0; i < 100; ++i) m.compute(fb, 0.001, out);  // 100 ms with no new command
+  EXPECT_NEAR(m.reference()[0], fb.q[0], 1e-9);
+}
+
 TEST(JointPositionMode, ZeroTimeoutDisablesTheWatchdog) {
   Dynamics dyn(URDF_PATH);
   JointPositionParams p;
