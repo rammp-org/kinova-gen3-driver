@@ -24,6 +24,16 @@
 using namespace kinova;
 using namespace kinova::interface;
 
+namespace kinova {
+struct SeqlockTestAccess {
+  // These tests drive compute() manually and leave the transport writer stopped.
+  // An odd sequence models a writer paused in the middle of a publication.
+  static void block_reads(Seqlock<JointFeedback>& snap) {
+    snap.seq_.fetch_or(1u, std::memory_order_release);
+  }
+};
+}  // namespace kinova
+
 TEST(ValueTypes, DefaultsAndResultCodes) {
   TrajectoryGoal g;  // default-constructs
   g.control_mode = ControlModeKind::kPosition;
@@ -575,6 +585,242 @@ TEST(SupervisorSampler, ReusesLastGoodQOnFailedSnapshotRead) {
 // ---------------------------------------------------------------------------
 // Halt path: settle everything ACCEPTed, then hold where the arm actually is.
 // ---------------------------------------------------------------------------
+
+// The sampler has never had a good read, so its cache is the Zero initializer.
+// The reference is slewing toward a target when the halt lands: the test waits
+// until it STOPS (the sampler's hold, nothing else stops it) and checks where.
+TEST(Supervisor, FailedHaltReadHoldsPositionBeforeFirstSample) {
+  SupFix f;
+  f.sup.start();
+  const JointFeedback entry = make_feedback(0.4);
+  f.pos.on_enter(entry);
+  f.pos.set_target(JointVec::Constant(0.5));
+  JointCommand out;
+  for (int i = 0; i < 10; ++i) f.pos.compute(entry, 0.001, out);
+  const JointVec at_halt = out.position;
+  ASSERT_GT(at_halt[0], entry.q[0] + 1e-3);  // moving, and away from zero
+  SeqlockTestAccess::block_reads(f.snap);
+  JointFeedback unavailable;
+  ASSERT_FALSE(f.snap.load(unavailable));
+  f.sup.on_halt(HaltReason::kEmergencyStop);
+
+  bool stopped = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!stopped && std::chrono::steady_clock::now() < deadline) {
+    f.pos.compute(entry, 0.001, out);
+    const JointVec before = out.position;
+    f.pos.compute(entry, 0.001, out);
+    stopped = out.position.isApprox(before);
+    if (!stopped) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  f.sup.stop();
+  ASSERT_TRUE(stopped) << "the sampler's halt never held the reference";
+  // Held where it was commanding: at or just past the reference at the halt
+  // (the polls above advance it until the sampler acts), short of the 0.5
+  // target, and not on its way to the zero posture.
+  EXPECT_GE(out.position.minCoeff(), at_halt.minCoeff() - 1e-9);
+  EXPECT_LT(out.position.maxCoeff(), 0.49);
+  const JointVec held = out.position;
+  for (int i = 0; i < 10; ++i) {
+    f.pos.compute(entry, 0.001, out);
+    EXPECT_TRUE(out.position.isApprox(held));
+  }
+}
+
+TEST(Supervisor, FailedSecondStreamCloseHoldsCurrentPositionReference) {
+  for (const bool watchdog : {false, true}) {
+    SCOPED_TRACE(watchdog ? "watchdog" : "explicit close");
+    SupFix f;
+    f.sup.start();
+    StreamOpenRequest request;
+    request.control_mode = ControlModeKind::kPosition;
+    request.kind = SetpointKind::kJointPosition;
+    request.timeout_s = 1.0;
+    const auto first = make_feedback(0.1);
+    f.snap.store(first);
+    f.pos.on_enter(first);
+    ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+    f.sup.on_stream_close({});
+
+    const auto second = make_feedback(0.4);
+    f.pos.on_enter(second);
+    request.timeout_s = watchdog ? 0.05 : 1.0;
+    ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+    f.pos.set_target(JointVec::Constant(0.5));
+    JointCommand out;
+    f.pos.compute(second, 0.001, out);
+    const JointVec reference = out.position;
+    ASSERT_FALSE(reference.isApprox(second.q));
+
+    SeqlockTestAccess::block_reads(f.snap);
+    if (watchdog) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      while (f.sup.stream_close_cause() != StreamCloseCause::kDeadlineExpired &&
+             std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      EXPECT_EQ(f.sup.stream_close_cause(), StreamCloseCause::kDeadlineExpired);
+    } else {
+      f.sup.on_stream_close({});
+    }
+    f.sup.stop();
+    for (int i = 0; i < 10; ++i) {
+      f.pos.compute(second, 0.001, out);
+      EXPECT_TRUE(out.position.isApprox(reference));
+    }
+  }
+}
+
+// The same hold with the cyclic loop RUNNING: the request is published while
+// cycles are in flight and resolved by the RT thread. A position stream is
+// slewing toward a target it cannot reach (the sim arm stays at 0.4, so the
+// leash would park an un-held reference at 0.4 + max_following_error = 0.75).
+// The friend hook holds with a live writer: store() takes the odd sequence to
+// even only for the few nanoseconds of its own copy.
+TEST(Supervisor, FailedReadHoldsThePositionReferenceWithTheLoopRunning) {
+  for (const bool halt : {false, true}) {
+    SCOPED_TRACE(halt ? "halt" : "close");
+    SupFix f(0.4);
+    f.sup.start();
+    f.run_rt();
+    StreamOpenRequest request;
+    request.control_mode = ControlModeKind::kPosition;
+    request.kind = SetpointKind::kJointPosition;
+    request.timeout_s = 5.0;
+    ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+    EXPECT_EQ(f.sup.on_query_stream().snapshot_read_failures, 0u);
+    JointSetpoint sp;
+    sp.values = JointVec::Constant(1.0);
+    for (int i = 0; i < 5; ++i) {
+      f.sup.on_setpoint_joint_position(sp);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    SeqlockTestAccess::block_reads(f.snap);
+    if (halt)
+      f.sup.on_halt(HaltReason::kEmergencyStop);
+    else
+      f.sup.on_stream_close({});
+    // Long enough for an un-held reference to reach the leash from anywhere.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    EXPECT_GE(f.sup.on_query_stream().snapshot_read_failures, 1u);  // counted
+    f.sup.stop();
+    f.teardown();
+    const double held = f.sim.last_command().position[0];
+    EXPECT_GT(held, 0.405);  // not the measured joints, and not the zero posture
+    EXPECT_LT(held, 0.70);   // and it stopped: short of the leash
+  }
+}
+
+// An impedance trajectory is running and the reference has left the measured
+// joints (a real spring error) when the halt lands. No stream is open, so the
+// only hold is the sampler's, and the settled goal is its acknowledgment.
+TEST(Supervisor, FailedHaltReadHoldsImpedanceReference) {
+  SupFix f;
+  const auto entry = make_feedback(0.4);
+  f.snap.store(entry);
+  f.imp.on_enter(entry);
+  f.sup.start();
+  interface::TrajectoryGoal g;
+  g.trajectory = ramp7(0.4, 0.9, 2.0);
+  g.control_mode = interface::ControlModeKind::kImpedance;
+  g.preemption = interface::Preemption::kLatestWins;
+  g.path_tolerance = JointVec::Constant(-1.0);
+  interface::GoalId id{};
+  id[0] = 9;
+  ASSERT_EQ(f.sup.on_trajectory_goal(g), interface::GoalResponse::kAccept);
+  f.sup.on_trajectory_accepted(id, g);
+
+  // Drive compute() by hand until the reference is well off the measured joints.
+  JointCommand out;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (f.imp.reference()[0] < entry.q[0] + 0.1 && std::chrono::steady_clock::now() < deadline) {
+    f.imp.compute(entry, 0.001, out);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const JointVec at_halt = f.imp.reference();
+  ASSERT_GE(at_halt[0], entry.q[0] + 0.1);
+  ASSERT_EQ(f.be.result_count(), 0u);  // still running
+
+  SeqlockTestAccess::block_reads(f.snap);
+  f.sup.on_halt(HaltReason::kEmergencyStop);
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (f.be.result_count() == 0u && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_EQ(f.be.result_count(), 1u);  // the sampler took the halt
+  EXPECT_EQ(f.be.last_result().error_code, interface::result_code::kHalted);
+  f.sup.stop();  // joins the sampler: its hold is published
+
+  // A hold written from the sampler's cache (the measured 0.4, its last
+  // trajectory tick) would pull the reference back there.
+  for (int i = 0; i < 300; ++i) f.imp.compute(entry, 0.001, out);
+  EXPECT_LT((f.imp.reference() - at_halt).cwiseAbs().maxCoeff(), 5e-3);
+  EXPECT_GT((f.imp.reference() - entry.q).cwiseAbs().minCoeff(), 0.09);
+  const JointVec held = f.imp.reference();
+  for (int i = 0; i < 10; ++i) f.imp.compute(entry, 0.001, out);
+  EXPECT_TRUE(f.imp.reference().isApprox(held));
+}
+
+// The compliant velocity tick leashes its reference to measured q. A failed read
+// must not leash it to the sampler's cache, here an earlier session's posture.
+TEST(Supervisor, FailedCompliantStreamTickDoesNotLeashToAnOlderSample) {
+  SupFix f;
+  f.sup.start();
+  StreamOpenRequest request;
+  request.control_mode = ControlModeKind::kImpedance;
+  request.kind = SetpointKind::kJointVelocity;
+  request.timeout_s = 1.0;
+  const auto older = make_feedback(0.1);
+  f.snap.store(older);
+  f.imp.on_enter(older);
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // ticks read `older`
+  f.sup.on_stream_close({});
+
+  const auto now = make_feedback(0.9);
+  f.snap.store(now);
+  f.imp.on_enter(now);
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);  // the open itself needs a good read
+  // Blocked straight after the open, so the sampler's cache is still `older`.
+  // (A tick that slips in first reads `now` and the test passes either way.)
+  SeqlockTestAccess::block_reads(f.snap);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  f.sup.stop();
+
+  JointCommand out;
+  for (int i = 0; i < 10; ++i) f.imp.compute(now, 0.001, out);
+  EXPECT_TRUE(f.imp.reference().isApprox(now.q));
+}
+
+// The compliant open seeds the sampler's reference from measured joints. With
+// no good read there is nothing to seed it from (the mode's reference() is
+// RT-owned), so the open is refused and the mode keeps holding where it was.
+TEST(Supervisor, CompliantStreamOpenIsRefusedWhenTheSnapshotReadFails) {
+  for (const SetpointKind kind : {SetpointKind::kJointVelocity, SetpointKind::kEeTwist}) {
+    SupFix f;
+    f.sup.start();
+    StreamOpenRequest request;
+    request.control_mode = ControlModeKind::kImpedance;
+    request.kind = kind;
+    request.timeout_s = 1.0;
+    const auto now = make_feedback(0.9);
+    f.snap.store(now);
+    f.imp.on_enter(now);
+    SeqlockTestAccess::block_reads(f.snap);
+
+    const StreamOpenResult res = f.sup.on_stream_open(request);
+    EXPECT_FALSE(res.accepted);
+    EXPECT_EQ(res.error_code, result_code::kStreamRejected);
+    EXPECT_EQ(res.message, "no joint feedback to seed the stream; retry");
+    JointSetpoint sp;  // no session behind the refusal: a setpoint must move nothing
+    sp.values = JointVec::Constant(0.5);
+    f.sup.on_setpoint_joint_velocity(sp);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    f.sup.stop();
+
+    JointCommand out;
+    for (int i = 0; i < 10; ++i) f.imp.compute(now, 0.001, out);
+    EXPECT_TRUE(f.imp.reference().isApprox(now.q));
+  }
+}
 
 TEST(Supervisor, HaltSettlesTheActiveGoalAsHalted) {
   SupFix f;

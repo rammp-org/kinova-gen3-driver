@@ -180,6 +180,9 @@ class Supervisor : public CommandSink,
   // nullptr for the kinds that have no joint target (kTorque, kVelocity) so a
   // caller must decide what to do rather than silently writing into pos_.
   kinova::JointTargetSink* sink_for(ControlModeKind);
+  void hold_joint_sink(ControlModeKind, bool fresh, const JointFeedback&);
+  // Bounded, retrying snapshot read for the non-RT threads; counts a give-up.
+  bool read_feedback(JointFeedback&);
   // The pose-target sink a control mode kind owns, EXPLICIT for the same reason
   // sink_for is: an inline "impedance or else" ternary would recreate the exact
   // binary mapping sink_for's own comment records as having been wrong before.
@@ -262,6 +265,8 @@ class Supervisor : public CommandSink,
   // Why the last session ended. Written by whichever thread ran the teardown,
   // read by anyone asking after the fact.
   std::atomic<StreamCloseCause> close_cause_{StreamCloseCause::kNone};
+  // read_feedback() give-ups since construction; reported in StreamStatus.
+  std::atomic<uint64_t> snap_read_failures_{0};
   // Serialises the streaming WRITES (admit + set_target) against the teardown's
   // hold latch. The mark-closed-first ordering decides WHETHER a setpoint is
   // admitted; this makes admit-and-write atomic with respect to close_stream(),
@@ -272,8 +277,6 @@ class Supervisor : public CommandSink,
   // gripper's set_target() against on_halt's release(). Backend/sampler threads
   // only -- never taken on the RT path, and never held across the mode settle.
   std::mutex stream_mtx_;
-  JointVec stream_hold_q_ = JointVec::Zero();   // last-good measured q for the teardown hold
-  bool have_hold_q_ = false;                    // false until the first successful snapshot read
   std::chrono::steady_clock::time_point t0_{};  // time origin for session stamps; set in start()
 
   // Compliant velocity/twist sessions (#63). The backend thread only STORES the

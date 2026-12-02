@@ -55,6 +55,11 @@ void JointImpedanceMode::set_target(const Pose& x_d) noexcept {
   wd_.bump();  // BOTH setters must bump, or a streamed pose reads as stale
 }
 
+void JointImpedanceMode::hold_reference() noexcept {
+  source_.store(TargetSource::kEntryHold, std::memory_order_release);
+  wd_.bump();
+}
+
 void JointImpedanceMode::set_joint_target(const JointTarget& t) noexcept {
   const int next = 1 - jt_active_.load(std::memory_order_relaxed);
   ext_q_target_[next] = t;
@@ -137,7 +142,7 @@ void JointImpedanceMode::compute(const JointFeedback& fb, double dt_s, JointComm
     ik_.set_params(p.ik);                // fixed-size copy, no alloc
     last_ik_ = ik_.solve(target, q_d_);  // warm-started from last cycle
   } else {
-    // No external target: keep the joint reference captured by on_enter. IK
+    // No external target: keep the current joint reference. IK
     // would move the redundant posture even with zero Cartesian error, including
     // during the supervisor's settle interval before its first joint target.
     // Leave the non-RT target buffers untouched.

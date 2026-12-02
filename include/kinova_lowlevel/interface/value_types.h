@@ -245,6 +245,11 @@ struct StreamStatus {
   ControlModeKind control_mode = ControlModeKind::kPosition;
   double timeout_s = 0.0;
   uint64_t rejected_count = 0;  // refused by the SESSION, not the Arbiter
+  // Feedback snapshot reads the Supervisor gave up on (after its bounded retry)
+  // since it was constructed, at a halt, a stream open/close, or a trajectory or
+  // compliant-stream tick. Cumulative; expected to stay 0. Each one made a halt or
+  // close hold the mode's own reference, skipped a tick, or refused an open.
+  uint64_t snapshot_read_failures = 0;
 };
 
 struct GrantResult {

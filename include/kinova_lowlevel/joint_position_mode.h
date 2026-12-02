@@ -127,6 +127,16 @@ class JointPositionMode : public ControlMode, public JointTargetSink, public Pos
   // seems to have been ignored: it was probably clamped to the hardware limit.
   JointPositionParams params() const noexcept;
 
+  // Hold the reference this mode is commanding NOW, whatever target was last
+  // written. Safe from any non-RT thread: it only publishes the request, and
+  // compute() resolves it against the reference the RT thread owns. The hold is
+  // re-read every cycle, not anchored: if the arm is displaced past
+  // max_following_error the leash moves the reference and the hold stays where
+  // the leash left it, where a joint target would pull back. The watchdog still
+  // applies (stale -> freeze at measured q). A request made before on_enter is
+  // discarded by on_enter.
+  void hold_reference() noexcept;
+
   // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
   // do not call these from another thread while the RT loop is running.
   JointVec reference() const noexcept { return q_ref_; }
@@ -152,10 +162,13 @@ class JointPositionMode : public ControlMode, public JointTargetSink, public Pos
   JointPositionParams params_[2];
   std::atomic<int> params_active_{0};
 
-  // Target source, selected by the most recent setter (single-writer, non-RT).
+  // Target source, selected by the most recent setter. The setters are
+  // single-writer (non-RT); hold_reference() is only an atomic store plus the
+  // watchdog bump, and may be called from any non-RT thread.
   // Named kEntry rather than kEntryPose because what is captured at entry is a
-  // joint CONFIGURATION, not a pose.
-  enum class TargetSource : int { kEntry, kPose, kJoint };
+  // joint CONFIGURATION, not a pose. kHold targets the reference itself (q_ref_),
+  // so the rate limiter adds nothing: see hold_reference().
+  enum class TargetSource : int { kEntry, kPose, kJoint, kHold };
   JointVec entry_q_ = JointVec::Zero();
   JointVec ext_target_[2];
   std::atomic<int> ext_active_{0};

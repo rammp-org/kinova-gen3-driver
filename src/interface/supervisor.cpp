@@ -170,10 +170,9 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
   const auto t0 = clock::now();
   GoalId active_id{};
   bool have_active = false;
-  JointVec q_meas = JointVec::Zero();  // last-good measured q; reused when a snapshot read fails
-  bool have_q_meas = false;            // false until the FIRST successful snapshot read:
-                                       // q_meas is still the Zero initializer before that,
-                                       // and nothing downstream may treat it as a posture
+  JointVec q_meas = JointVec::Zero();  // last-good measured q; reused when a snapshot read fails,
+                                       // for tolerance checks and reported feedback ONLY --
+                                       // never written to a sink as a target
   auto last_tick = clock::now();       // for the compliant-velocity integration dt
   bool was_latched = false;            // the contact latch as of the last iteration
   // The global speed scale in force (#114). Starts AT the target, so a
@@ -245,11 +244,10 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       have_active = false;
       in_flight_.store(false);
       JointFeedback fb;
-      const bool ok = snap_.load(fb);
-      q_meas = sampled_q(ok, fb.q, q_meas);  // never inject a phantom zero here of all places
+      const bool ok = read_feedback(fb);
       // Torque's safe-stop is gravity-comp hold, already restored by close_stream()
       // above -- it has no joint target to latch, so there is nothing to write.
-      if (sink) sink->set_target(q_meas);  // hold at MEASURED q, not the last reference
+      hold_joint_sink(k, ok, fb);  // measured q; on a failed read, the mode's own reference
     }
     // 0b) lifecycle half of the streaming deadline. The mode has already made the
     //     OUTPUT safe at 1 kHz (its own watchdog); this closes the session, latches
@@ -280,8 +278,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         (session_.kind() == SetpointKind::kJointVelocity ||
          session_.kind() == SetpointKind::kEeTwist)) {
       JointFeedback fb;
-      const bool ok = snap_.load(fb);
-      have_q_meas = have_q_meas || ok;
+      const bool ok = read_feedback(fb);
       q_meas = sampled_q(ok, fb.q, q_meas);  // the leash needs MEASURED q, never a phantom zero
       std::lock_guard<std::mutex> l(stream_mtx_);
       // Re-checked under the lock: a close that landed since the test above has
@@ -289,11 +286,11 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       // KIND and MODE are re-read too: a close-plus-reopen that both landed in
       // the gap would otherwise have this tick integrate the dead session's
       // stale command into a different-kind session (review finding).
-      // have_q_meas: before the FIRST good read, q_meas is the Zero
-      // initializer and the leash would drag the reference toward the zero
-      // posture (review finding) -- skip the tick, the mode keeps holding.
-      if (stream_open_.load() && have_q_meas &&
-          session_.control_mode() == ControlModeKind::kImpedance &&
+      // ok: after a failed read q_meas is an OLDER sample (a trajectory's, an
+      // earlier session's, or the Zero initializer) and the leash would drag the
+      // reference toward that posture -- skip the tick, the mode keeps its own
+      // target, and its watchdog freezes it if the reads keep failing.
+      if (stream_open_.load() && ok && session_.control_mode() == ControlModeKind::kImpedance &&
           (session_.kind() == SetpointKind::kJointVelocity ||
            session_.kind() == SetpointKind::kEeTwist)) {
         JointVec qd = JointVec::Zero();
@@ -531,8 +528,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
     // 2) tick the active trajectory
     if (traj_->is_active()) {
       JointFeedback fb;
-      const bool ok = snap_.load(fb);  // sequence the read; don't rely on arg eval order
-      have_q_meas = have_q_meas || ok;
+      const bool ok = read_feedback(fb);     // sequence the read; don't rely on arg eval order
       q_meas = sampled_q(ok, fb.q, q_meas);  // failed read -> reuse last-good q (no phantom zero)
       const ExecStatus st = traj_->tick(secs_since(t0), q_meas, speed);
       TrajectoryFeedback fbk;
@@ -839,8 +835,9 @@ GripperState Supervisor::on_query_gripper() {
 // from any thread -- which is the point: it is the only way a backend can tell an
 // expired session from a live one.
 StreamStatus Supervisor::on_query_stream() {
-  return {session_.is_open(), session_.kind(), session_.control_mode(), session_.timeout_s(),
-          session_.rejected_count()};
+  return {session_.is_open(),        session_.kind(),
+          session_.control_mode(),   session_.timeout_s(),
+          session_.rejected_count(), snap_read_failures_.load(std::memory_order_relaxed)};
 }
 
 StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
@@ -913,6 +910,17 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   if (contact_latched()) return {false, result_code::kContactStop, kContactRefusal};
   if (active_mode_kind_.load() != want)  // a goal or another open switched it meanwhile
     return {false, result_code::kStreamRejected, "the mode changed during the open; retry"};
+  // Compliant velocity/twist (#63): the sampler integrates a reference that is
+  // seeded below from the MEASURED joints. If the snapshot read fails there is
+  // nothing safe to seed it from -- the mode's reference() is RT-owned and
+  // reading it here is a data race that can seed a torn vector (#127) -- so
+  // refuse, before the watchdog is re-armed. The mode keeps holding as it was.
+  const bool compliant_stream =
+      want == ControlModeKind::kImpedance &&
+      (r.kind == SetpointKind::kJointVelocity || r.kind == SetpointKind::kEeTwist);
+  JointFeedback seed_fb;
+  if (compliant_stream && !read_feedback(seed_fb))
+    return {false, result_code::kStreamRejected, "no joint feedback to seed the stream; retry"};
   // One deadline, pushed into the mode so it can make the OUTPUT safe at 1 kHz
   // while the session handles lifecycle at sampler rate. set_command_timeout is
   // CommandWatchdog::arm under the hood -- see Task 4.
@@ -928,14 +936,11 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   // Compliant velocity/twist (#63): the SAMPLER integrates, so seed its state
   // here, before the session becomes visible -- reference at measured q (the
   // first tick holds) and no stored command (a session that opens and says
-  // nothing must not resume a velocity someone streamed last session). On a
-  // torn first snapshot read, the mode's own reference is the honest fallback,
-  // never a phantom zero. Harmless if session_.open refuses below: the sampler
-  // only reads this state while a session is open.
-  if (want == ControlModeKind::kImpedance &&
-      (r.kind == SetpointKind::kJointVelocity || r.kind == SetpointKind::kEeTwist)) {
-    JointFeedback fb;
-    stream_q_ref_ = snap_.load(fb) ? fb.q : imp_.reference();
+  // nothing must not resume a velocity someone streamed last session).
+  // Harmless if session_.open refuses below: the sampler only reads this state
+  // while a session is open.
+  if (compliant_stream) {
+    stream_q_ref_ = seed_fb.q;
     stream_qd_cmd_.setZero();
     stream_twist_cmd_.setZero();
   }
@@ -962,6 +967,45 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   return res;
 }
 
+// The ONE place a halt or a stream teardown latches its hold. With a good
+// snapshot read: the measured joints. With a failed one: the running mode's own
+// reference, resolved on the RT thread that owns it -- never a joint vector
+// cached from an earlier read, which can be a previous session's posture or the
+// Zero initializer. Kinds with no joint sink (torque, velocity) are left alone.
+void Supervisor::hold_joint_sink(ControlModeKind mode, bool fresh, const JointFeedback& fb) {
+  if (fresh) {
+    if (auto* sink = sink_for(mode)) sink->set_target(fb.q);
+    return;
+  }
+  switch (mode) {  // no default: a new kind must say what its failed-read hold is
+    case ControlModeKind::kPosition:
+      pos_.hold_reference();
+      return;
+    case ControlModeKind::kImpedance:
+      imp_.hold_reference();
+      return;
+    case ControlModeKind::kTorque:
+    case ControlModeKind::kVelocity:
+      return;  // no joint sink; see sink_for
+  }
+}
+
+// The snapshot read for the sampler and backend threads. Seqlock::load is 16
+// back-to-back spins, sized for a caller that must not wait; these callers can.
+// Up to kSnapshotReadAttempts loads with a yield between them (no sleep, so the
+// added cost is bounded by three yields), then give up and count it. A failure
+// here means the writer was stuck mid-store for all of that, and the callers
+// fall back to hold_reference() / skip / refuse. Never called on the RT thread.
+bool Supervisor::read_feedback(JointFeedback& fb) {
+  constexpr int kSnapshotReadAttempts = 4;
+  for (int attempt = 0; attempt < kSnapshotReadAttempts; ++attempt) {
+    if (attempt > 0) std::this_thread::yield();
+    if (snap_.load(fb)) return true;
+  }
+  snap_read_failures_.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
 void Supervisor::on_stream_close(const StreamCloseRequest&) {
   close_stream(StreamCloseCause::kClientRequest);
 }
@@ -982,21 +1026,9 @@ void Supervisor::close_stream(StreamCloseCause cause) {
   // the session the lifecycle, so the teardown owns the hold. Written before the
   // disarm below so the mode never sees an un-held cycle.
   const ControlModeKind running = active_mode_kind_.load();
-  if (kinova::JointTargetSink* sink = sink_for(running)) {
-    JointFeedback fb;
-    const bool ok = snap_.load(fb);
-    if (!ok && !have_hold_q_) {
-      // FIRST close and a failed Seqlock read: there is no last-good q yet. Skipping
-      // the hold here is not an option -- position mode would disarm, un-stale, and
-      // slew back toward the last streamed setpoint AFTER the session closed. The
-      // running mode's own reference is always valid, so hold there instead.
-      stream_hold_q_ =
-          (running == ControlModeKind::kImpedance) ? imp_.reference() : pos_.reference();
-    }
-    stream_hold_q_ = sampled_q(ok, fb.q, stream_hold_q_);  // no phantom zero, ever
-    have_hold_q_ = true;
-    sink->set_target(stream_hold_q_);  // hold at MEASURED q
-  }
+  JointFeedback fb;
+  const bool ok = read_feedback(fb);
+  hold_joint_sink(running, ok, fb);  // measured q; on a failed read, the mode's own reference
   // Velocity mode has no joint target to hold either, but unlike torque its
   // safe-stop is not "restore the default and let it ramp" -- it is zero velocity,
   // commanded directly, so a closed session can never leave the arm coasting on
@@ -1015,7 +1047,7 @@ void Supervisor::close_stream(StreamCloseCause cause) {
   // re-enters a mode only when the KIND changes -- so without this, one IK fault
   // would make every future kEePose/kPosition session close on its first sampler
   // tick, for the life of the process. Written after the hold above, by which point
-  // the mode's target source is a joint target and no further solve can re-latch
+  // the mode's target source is a joint target or a hold and no further solve can re-latch
   // it. Unconditional: pos_ owns the flag whichever mode was running.
   pos_.clear_ik_fault();
 }

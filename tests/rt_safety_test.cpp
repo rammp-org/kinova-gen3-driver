@@ -323,7 +323,11 @@ TEST(RtSafety, JointImpedanceModeNoMajorFaultsSteadyState) {
     std::thread measure_watch([&] {
       if (!mode.wait_for_entry(measure_stop)) return;
       mode.set_target(away);
-      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      // The failed-snapshot hold (#127), requested from this non-RT thread while
+      // IK is live: the hold branch runs for the rest of the measured window.
+      mode.hold_reference();
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
       measure_stop.store(true);
     });
     ex.run(measure_stop);
@@ -331,7 +335,7 @@ TEST(RtSafety, JointImpedanceModeNoMajorFaultsSteadyState) {
 
     ResourceUsage u1 = read_usage();
     EXPECT_GT(mode.ik_cycles, 0u) << "measurement never exercised IK";
-    EXPECT_EQ(mode.hold_cycles_after_ik, 0u) << "IK stopped during measurement";
+    EXPECT_GT(mode.hold_cycles_after_ik, 0u) << "measurement never exercised the hold";
     majflt_delta.store(u1.majflt - u0.majflt);
     stop.store(true);
   });
@@ -475,13 +479,21 @@ TEST(RtSafety, JointPositionModeNoMajorFaultsSteadyState) {
       JointVec target;
       target.setConstant(0.4);
       mode.set_target(target);
-      std::this_thread::sleep_for(std::chrono::milliseconds(480));
+      std::this_thread::sleep_for(std::chrono::milliseconds(240));
+      // The failed-snapshot hold (#127): requested from this non-RT thread while
+      // the reference is still slewing, so the kHold branch runs for the rest of
+      // the measured window.
+      mode.hold_reference();
+      std::this_thread::sleep_for(std::chrono::milliseconds(240));
       measure_stop.store(true);
     });
     ex.run(measure_stop);
     measure_watch.join();
 
     ResourceUsage u1 = read_usage();
+    // 0.5 rad/s for 240 ms is 0.12 rad: the hold stopped it short of the target.
+    EXPECT_GT(mode.reference()[0], 0.0);
+    EXPECT_LT(mode.reference()[0], 0.39) << "the hold never took effect";
     majflt_delta.store(u1.majflt - u0.majflt);
     stop.store(true);
   });

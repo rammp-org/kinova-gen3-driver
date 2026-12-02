@@ -12,6 +12,44 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+### Added
+
+- `JointPositionMode::hold_reference()` and `JointImpedanceMode::hold_reference()`:
+  hold the reference the mode is commanding now, requested from a non-RT thread
+  and resolved in `compute()` (#127).
+- `StreamStatus::snapshot_read_failures`: how many feedback snapshot reads the
+  `Supervisor` has given up on since it was constructed. Expected to stay 0; read
+  it on hardware to learn the rate (#127).
+
+### Changed
+
+- A compliant velocity or twist stream open can now be refused with
+  `kStreamRejected`, "no joint feedback to seed the stream; retry", when the
+  feedback snapshot cannot be read. The mode has already been switched to
+  impedance by then, as with the neighbouring refusals. Retry the open (#127).
+- The `Supervisor`'s halt, stream open, stream close and tick reads of the
+  feedback snapshot try four times with a `yield` between tries before giving up
+  (non-RT threads only; `Seqlock::load` itself is unchanged) (#127).
+
+### Fixed
+
+- **A failed feedback snapshot read no longer makes a halt or a stream close
+  command an old joint posture** (#127). When the bounded seqlock read
+  failed, the `Supervisor` wrote a joint vector cached from an earlier read to
+  the active sink: the sampler's last trajectory tick (or the zero initialiser)
+  on a halt, the joints of an earlier close in `close_stream`, and the same
+  cache as the leash anchor of a compliant velocity or twist stream. A halt and
+  a close now go through one helper, `Supervisor::hold_joint_sink`: the measured
+  joints on a good read, and on a failed one the new
+  `JointPositionMode::hold_reference()` / `JointImpedanceMode::hold_reference()`,
+  which make `compute()` hold the reference the RT thread already owns. A
+  compliant stream tick whose read failed is skipped, and a compliant stream
+  open whose read failed is refused (`kStreamRejected`, "no joint feedback to
+  seed the stream; retry") where it used to seed from an unsynchronised read of
+  the impedance mode's RT-owned reference. On a failed read an
+  impedance hold keeps its current spring reference, where a good read relaxes
+  it to the measured joints.
+
 ## [2.0.0] — 2026-11-04
 
 A major release. Seven threads of work land together: one gains contract on every
