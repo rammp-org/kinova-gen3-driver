@@ -290,8 +290,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       // earlier session's, or the Zero initializer) and the leash would drag the
       // reference toward that posture -- skip the tick, the mode keeps its own
       // target, and its watchdog freezes it if the reads keep failing.
-      if (stream_open_.load() && ok &&
-          session_.control_mode() == ControlModeKind::kImpedance &&
+      if (stream_open_.load() && ok && session_.control_mode() == ControlModeKind::kImpedance &&
           (session_.kind() == SetpointKind::kJointVelocity ||
            session_.kind() == SetpointKind::kEeTwist)) {
         JointVec qd = JointVec::Zero();
@@ -529,7 +528,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
     // 2) tick the active trajectory
     if (traj_->is_active()) {
       JointFeedback fb;
-      const bool ok = snap_.load(fb);  // sequence the read; don't rely on arg eval order
+      const bool ok = snap_.load(fb);        // sequence the read; don't rely on arg eval order
       q_meas = sampled_q(ok, fb.q, q_meas);  // failed read -> reuse last-good q (no phantom zero)
       const ExecStatus st = traj_->tick(secs_since(t0), q_meas, speed);
       TrajectoryFeedback fbk;
