@@ -127,11 +127,13 @@ class JointPositionMode : public ControlMode, public JointTargetSink, public Pos
   // seems to have been ignored: it was probably clamped to the hardware limit.
   JointPositionParams params() const noexcept;
 
-  // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
-  // do not call these from another thread while the RT loop is running.
-  // Request a hold on the cyclic thread, which owns the current reference.
+  // Hold the reference this mode is commanding NOW, whatever target was last
+  // written. Safe from the non-RT thread: it only publishes the request, and
+  // compute() resolves it against the reference the RT thread owns.
   void hold_reference() noexcept;
 
+  // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
+  // do not call these from another thread while the RT loop is running.
   JointVec reference() const noexcept { return q_ref_; }
   IkResult last_ik() const noexcept { return last_ik_; }
 

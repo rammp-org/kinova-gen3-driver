@@ -646,53 +646,54 @@ TEST(Supervisor, FailedSecondStreamCloseHoldsCurrentPositionReference) {
   }
 }
 
-TEST(Supervisor, FailedCompliantStreamSeedKeepsCyclicReference) {
+TEST(Supervisor, FailedHaltReadHoldsImpedanceReference) {
   SupFix f;
   f.sup.start();
   const auto entry = make_feedback(0.4);
-  f.imp.on_enter(entry);
-  f.imp.set_target(JointVec::Constant(0.8));
-  f.snap.store(make_feedback(0.1));
-  SeqlockTestAccess::block_reads(f.snap);
-
+  f.snap.store(entry);
   StreamOpenRequest request;
   request.control_mode = ControlModeKind::kImpedance;
-  request.kind = SetpointKind::kJointVelocity;
+  request.kind = SetpointKind::kJointPosition;
   request.timeout_s = 1.0;
-  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);  // impedance is now the running mode
+  f.imp.on_enter(entry);
+  SeqlockTestAccess::block_reads(f.snap);
+  f.sup.on_halt(HaltReason::kEmergencyStop);  // closes the session, then the sampler's halt
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
   f.sup.stop();
 
   JointCommand out;
-  f.imp.compute(entry, 0.001, out);
+  for (int i = 0; i < 10; ++i) f.imp.compute(entry, 0.001, out);
   EXPECT_TRUE(f.imp.reference().isApprox(entry.q));
-  EXPECT_TRUE(f.imp.last_ref_velocity().isZero());
 }
 
-TEST(Supervisor, FailedCompliantStreamTickKeepsCyclicReference) {
+// The compliant velocity tick leashes its reference to measured q. A failed read
+// must not leash it to the sampler's cache, here an earlier session's posture.
+TEST(Supervisor, FailedCompliantStreamTickDoesNotLeashToAnOlderSample) {
   SupFix f;
   f.sup.start();
-  const auto entry = make_feedback(0.4);
-  const auto older = make_feedback(0.1);
-  f.imp.on_enter(entry);
-  f.snap.store(older);
-
   StreamOpenRequest request;
   request.control_mode = ControlModeKind::kImpedance;
   request.kind = SetpointKind::kJointVelocity;
   request.timeout_s = 1.0;
+  const auto older = make_feedback(0.1);
+  f.snap.store(older);
+  f.imp.on_enter(older);
+  ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // ticks read `older`
+  f.sup.on_stream_close({});
+
+  const auto now = make_feedback(0.9);
+  f.snap.store(now);
+  f.imp.on_enter(now);
+  SeqlockTestAccess::block_reads(f.snap);
   ASSERT_TRUE(f.sup.on_stream_open(request).accepted);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  JointCommand out;
-  f.imp.compute(entry, 0.001, out);
-  const auto reference = f.imp.reference();
-  ASSERT_FALSE(reference.isApprox(entry.q));
-
-  SeqlockTestAccess::block_reads(f.snap);
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
   f.sup.stop();
-  f.imp.compute(entry, 0.001, out);
-  EXPECT_TRUE(f.imp.reference().isApprox(reference));
-  EXPECT_TRUE(f.imp.last_ref_velocity().isZero());
+
+  JointCommand out;
+  for (int i = 0; i < 10; ++i) f.imp.compute(now, 0.001, out);
+  EXPECT_TRUE(f.imp.reference().isApprox(now.q));
 }
 
 TEST(Supervisor, HaltSettlesTheActiveGoalAsHalted) {

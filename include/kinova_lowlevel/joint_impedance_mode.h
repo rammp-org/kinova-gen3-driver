@@ -94,11 +94,13 @@ class JointImpedanceMode : public ControlMode, public PoseTargetSink, public Joi
   void set_speed_scale(double s) noexcept { speed_scale_.store(s, std::memory_order_relaxed); }
   double speed_scale() const noexcept { return speed_scale_.load(std::memory_order_relaxed); }
 
-  // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
-  // do not call these from another thread while the RT loop is running.
-  // Request a hold on the cyclic thread, which owns the current reference.
+  // Hold the reference this mode is commanding NOW, whatever target was last
+  // written. Safe from the non-RT thread: it only publishes the request, and
+  // compute() resolves it against the reference the RT thread owns.
   void hold_reference() noexcept;
 
+  // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
+  // do not call these from another thread while the RT loop is running.
   JointVec reference() const noexcept { return q_d_; }
   IkResult last_ik() const noexcept { return last_ik_; }
   // The damping actually applied last cycle, 2·zeta·sqrt(Kq·M_ii(q)). Worth

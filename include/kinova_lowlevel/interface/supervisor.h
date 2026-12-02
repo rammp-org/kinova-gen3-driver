@@ -282,7 +282,6 @@ class Supervisor : public CommandSink,
   // backend write would put two writers on one single-writer double buffer.
   // All three are guarded by stream_mtx_ (seeded at open, read/advanced by the
   // sampler tick, overwritten by setpoints).
-  bool stream_q_seeded_ = false;  // under stream_mtx_
   JointVec stream_q_ref_ = JointVec::Zero();   // integrated reference configuration
   JointVec stream_qd_cmd_ = JointVec::Zero();  // latest joint-velocity command
   kinova::Vector6 stream_twist_cmd_ = kinova::Vector6::Zero();  // latest EE twist command
