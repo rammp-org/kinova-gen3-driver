@@ -12,6 +12,25 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+### Added
+
+- `JointPositionMode::hold_reference()` and `JointImpedanceMode::hold_reference()`:
+  hold the reference the mode is commanding now, requested from a non-RT thread
+  and resolved in `compute()` (#127).
+- `StreamStatus::snapshot_read_failures`: how many feedback snapshot reads the
+  `Supervisor` has given up on since it was constructed. Expected to stay 0; read
+  it on hardware to learn the rate (#127).
+
+### Changed
+
+- A compliant velocity or twist stream open can now be refused with
+  `kStreamRejected`, "no joint feedback to seed the stream; retry", when the
+  feedback snapshot cannot be read. The mode has already been switched to
+  impedance by then, as with the neighbouring refusals. Retry the open (#127).
+- The `Supervisor`'s halt, stream open, stream close and tick reads of the
+  feedback snapshot try four times with a `yield` between tries before giving up
+  (non-RT threads only; `Seqlock::load` itself is unchanged) (#127).
+
 ### Fixed
 
 - **A failed feedback snapshot read no longer makes a halt or a stream close

@@ -45,7 +45,7 @@ class Seqlock {
   }
 
  private:
-  friend struct SeqlockTestAccess;
+  friend struct SeqlockTestAccess;  // test-only: the unit tests define it to force a failed read
   std::atomic<uint32_t> seq_{0};
   T data_{};
 };

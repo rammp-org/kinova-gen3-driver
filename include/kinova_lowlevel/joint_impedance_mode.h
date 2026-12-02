@@ -95,8 +95,12 @@ class JointImpedanceMode : public ControlMode, public PoseTargetSink, public Joi
   double speed_scale() const noexcept { return speed_scale_.load(std::memory_order_relaxed); }
 
   // Hold the reference this mode is commanding NOW, whatever target was last
-  // written. Safe from the non-RT thread: it only publishes the request, and
-  // compute() resolves it against the reference the RT thread owns.
+  // written. Safe from any non-RT thread: it only publishes the request, and
+  // compute() resolves it against the reference the RT thread owns. The spring
+  // stays loaded toward that reference (it is NOT relaxed to the measured
+  // joints, which is what a joint target at measured q does), and the velocity
+  // and inertial feedforward drop to zero. A request made before on_enter is
+  // discarded by on_enter.
   void hold_reference() noexcept;
 
   // RT-thread-owned state, for tests and post-stop inspection. NOT synchronized:
@@ -135,8 +139,12 @@ class JointImpedanceMode : public ControlMode, public PoseTargetSink, public Joi
   JointImpedanceParams gains_[2];
   std::atomic<int> gains_active_{0};
 
-  // Target source, selected by the most recent setter (single-writer, non-RT):
-  //   kEntryHold - hold the joint configuration captured at on_enter (no external cmd)
+  // Target source, selected by the most recent setter. The setters are
+  // single-writer (non-RT); hold_reference() is only an atomic store plus the
+  // watchdog bump, and may be called from any non-RT thread.
+  //   kEntryHold - keep the current joint reference: the configuration captured
+  //                at on_enter until a target arrives, or, after hold_reference(),
+  //                the reference being commanded at that moment
   //   kPose      - external Cartesian target -> in-loop IK -> q_d
   //   kJoint     - external joint reference commanded directly (IK bypassed)
   // The RT reader loads source_ once per cycle and reads the matching buffer.

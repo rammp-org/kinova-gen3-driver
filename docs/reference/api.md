@@ -831,9 +831,16 @@ single-threaded and therefore exactly-once. It settles the active goal **and**
 every goal still waiting in its inbox with `result_code::kHalted`
 (`result_code::kContactStop`, −11, for `kContact`), then holds the active mode's
 target at the **measured** q. If the feedback snapshot read fails at that moment
-(the bounded seqlock read gives up), it calls the mode's `hold_reference()`
-instead: the mode holds the reference it is already commanding, and no joint
-vector cached from an earlier read is written. A goal the sampler had already taken from
+(the Supervisor tries the bounded seqlock read four times with a yield between
+tries, then gives up and counts it in `StreamStatus::snapshot_read_failures`), it
+calls the mode's `hold_reference()` instead: the mode holds the reference it is
+already commanding, and no joint vector cached from an earlier read is written.
+**The two holds differ in impedance.** A hold at the measured joints relaxes the
+spring. `hold_reference()` keeps the spring reference, so a halted arm that was
+off its reference (blocked, or in contact) **keeps pushing toward it**: up to
+`Kq × max_tracking_error`, then `torque_limit`, until a new target or a mode
+switch. In position mode the two differ only if the arm is displaced past
+`max_following_error` while held. A goal the sampler had already taken from
 its inbox when the halt landed (for example while it slept through a mode settle)
 is settled the same way instead of being started.
 
@@ -1018,7 +1025,8 @@ recovery is `clear_contact()`, not a re-open) and `kHalted` for every other
 reason. Every close latches a hold on the session's joint sink: the measured
 joints, or, when the feedback snapshot read fails, the mode's own current
 reference (`hold_reference()`, which `JointImpedanceMode` has too), never the
-joints of an earlier close. The
+joints of an earlier close. In impedance the failed-read hold keeps the spring
+loaded toward that reference; see [`on_halt`](#commandsinkon_halthaltreason). The
 distinction that matters operationally is `kDeadlineExpired` versus `kIkFault`:
 the first says the client went quiet and re-opening is the right response, the
 second says the driver could not solve for the poses being streamed, and
