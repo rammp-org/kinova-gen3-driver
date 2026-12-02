@@ -177,7 +177,10 @@ Differences from the `× velocity` pairs that matter to a client:
   at which point the teardown closes the session
   (`StreamCloseCause::kDeadlineExpired`) and latches the hold at measured q.
   A tick whose feedback snapshot read fails is skipped: the mode keeps the
-  target it has, and its own watchdog freezes it if the reads keep failing.
+  target it has **and that target's velocity feedforward**, so the arm can
+  still approach it. The skipped tick does not refresh the mode's watchdog
+  (client setpoints refresh only the session deadline), so the mode freezes on
+  its own once reads have failed for `timeout_s`.
   Size `timeout_s` accordingly: it is the bound on post-silence coasting.
 - **Gains apply at open.** These are impedance sessions, so
   `StreamOpenRequest::gains` works exactly as for any other impedance stream:
@@ -189,7 +192,10 @@ Differences from the `× velocity` pairs that matter to a client:
   the posture step at the first setpoint included — applies here too.
 - **Opening seeds a hold.** The reference seeds at measured q and the stored
   command at zero, so a session that opens and says nothing holds — it cannot
-  resume a velocity someone streamed in a previous session.
+  resume a velocity someone streamed in a previous session. If the feedback
+  snapshot read fails at the open there is nothing to seed from, and the open
+  is refused (`kStreamRejected`, `"no joint feedback to seed the stream;
+  retry"`); the mode keeps holding and the client re-opens.
 
 The `× velocity` pairs are untouched: same mode, same stiff contract, same
 1 kHz zero-on-stale response as before.

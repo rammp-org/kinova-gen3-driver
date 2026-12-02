@@ -24,7 +24,10 @@ that heading to the new version and bumps `package.xml`.
   joints on a good read, and on a failed one the new
   `JointPositionMode::hold_reference()` / `JointImpedanceMode::hold_reference()`,
   which make `compute()` hold the reference the RT thread already owns. A
-  compliant stream tick whose read failed is skipped. On a failed read an
+  compliant stream tick whose read failed is skipped, and a compliant stream
+  open whose read failed is refused (`kStreamRejected`, "no joint feedback to
+  seed the stream; retry") where it used to seed from an unsynchronised read of
+  the impedance mode's RT-owned reference. On a failed read an
   impedance hold keeps its current spring reference, where a good read relaxes
   it to the measured joints.
 

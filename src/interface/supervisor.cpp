@@ -247,7 +247,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       const bool ok = snap_.load(fb);
       // Torque's safe-stop is gravity-comp hold, already restored by close_stream()
       // above -- it has no joint target to latch, so there is nothing to write.
-      hold_joint_sink(k, ok, fb);  // hold at MEASURED q, not the last reference
+      hold_joint_sink(k, ok, fb);  // measured q; on a failed read, the mode's own reference
     }
     // 0b) lifecycle half of the streaming deadline. The mode has already made the
     //     OUTPUT safe at 1 kHz (its own watchdog); this closes the session, latches
@@ -909,6 +909,17 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   if (contact_latched()) return {false, result_code::kContactStop, kContactRefusal};
   if (active_mode_kind_.load() != want)  // a goal or another open switched it meanwhile
     return {false, result_code::kStreamRejected, "the mode changed during the open; retry"};
+  // Compliant velocity/twist (#63): the sampler integrates a reference that is
+  // seeded below from the MEASURED joints. If the snapshot read fails there is
+  // nothing safe to seed it from -- the mode's reference() is RT-owned and
+  // reading it here is a data race that can seed a torn vector (#127) -- so
+  // refuse, before the watchdog is re-armed. The mode keeps holding as it was.
+  const bool compliant_stream =
+      want == ControlModeKind::kImpedance &&
+      (r.kind == SetpointKind::kJointVelocity || r.kind == SetpointKind::kEeTwist);
+  JointFeedback seed_fb;
+  if (compliant_stream && !snap_.load(seed_fb))
+    return {false, result_code::kStreamRejected, "no joint feedback to seed the stream; retry"};
   // One deadline, pushed into the mode so it can make the OUTPUT safe at 1 kHz
   // while the session handles lifecycle at sampler rate. set_command_timeout is
   // CommandWatchdog::arm under the hood -- see Task 4.
@@ -924,14 +935,11 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   // Compliant velocity/twist (#63): the SAMPLER integrates, so seed its state
   // here, before the session becomes visible -- reference at measured q (the
   // first tick holds) and no stored command (a session that opens and says
-  // nothing must not resume a velocity someone streamed last session). On a
-  // torn first snapshot read, the mode's own reference is the honest fallback,
-  // never a phantom zero. Harmless if session_.open refuses below: the sampler
-  // only reads this state while a session is open.
-  if (want == ControlModeKind::kImpedance &&
-      (r.kind == SetpointKind::kJointVelocity || r.kind == SetpointKind::kEeTwist)) {
-    JointFeedback fb;
-    stream_q_ref_ = snap_.load(fb) ? fb.q : imp_.reference();
+  // nothing must not resume a velocity someone streamed last session).
+  // Harmless if session_.open refuses below: the sampler only reads this state
+  // while a session is open.
+  if (compliant_stream) {
+    stream_q_ref_ = seed_fb.q;
     stream_qd_cmd_.setZero();
     stream_twist_cmd_.setZero();
   }
@@ -995,7 +1003,7 @@ void Supervisor::close_stream(StreamCloseCause cause) {
   const ControlModeKind running = active_mode_kind_.load();
   JointFeedback fb;
   const bool ok = snap_.load(fb);
-  hold_joint_sink(running, ok, fb);  // hold at MEASURED q
+  hold_joint_sink(running, ok, fb);  // measured q; on a failed read, the mode's own reference
   // Velocity mode has no joint target to hold either, but unlike torque its
   // safe-stop is not "restore the default and let it ramp" -- it is zero velocity,
   // commanded directly, so a closed session can never leave the arm coasting on
@@ -1014,7 +1022,7 @@ void Supervisor::close_stream(StreamCloseCause cause) {
   // re-enters a mode only when the KIND changes -- so without this, one IK fault
   // would make every future kEePose/kPosition session close on its first sampler
   // tick, for the life of the process. Written after the hold above, by which point
-  // the mode's target source is a joint target and no further solve can re-latch
+  // the mode's target source is a joint target or a hold and no further solve can re-latch
   // it. Unconditional: pos_ owns the flag whichever mode was running.
   pos_.clear_ik_fault();
 }
