@@ -181,6 +181,8 @@ class Supervisor : public CommandSink,
   // caller must decide what to do rather than silently writing into pos_.
   kinova::JointTargetSink* sink_for(ControlModeKind);
   void hold_joint_sink(ControlModeKind, bool fresh, const JointFeedback&);
+  // Bounded, retrying snapshot read for the non-RT threads; counts a give-up.
+  bool read_feedback(JointFeedback&);
   // The pose-target sink a control mode kind owns, EXPLICIT for the same reason
   // sink_for is: an inline "impedance or else" ternary would recreate the exact
   // binary mapping sink_for's own comment records as having been wrong before.
@@ -263,6 +265,8 @@ class Supervisor : public CommandSink,
   // Why the last session ended. Written by whichever thread ran the teardown,
   // read by anyone asking after the fact.
   std::atomic<StreamCloseCause> close_cause_{StreamCloseCause::kNone};
+  // read_feedback() give-ups since construction; reported in StreamStatus.
+  std::atomic<uint64_t> snap_read_failures_{0};
   // Serialises the streaming WRITES (admit + set_target) against the teardown's
   // hold latch. The mark-closed-first ordering decides WHETHER a setpoint is
   // admitted; this makes admit-and-write atomic with respect to close_stream(),
