@@ -176,6 +176,8 @@ Differences from the `× velocity` pairs that matter to a client:
   the session deadline lapses (up to `timeout_s` after your last setpoint),
   at which point the teardown closes the session
   (`StreamCloseCause::kDeadlineExpired`) and latches the hold at measured q.
+  A tick whose feedback snapshot read fails is skipped: the mode keeps the
+  target it has, and its own watchdog freezes it if the reads keep failing.
   Size `timeout_s` accordingly: it is the bound on post-silence coasting.
 - **Gains apply at open.** These are impedance sessions, so
   `StreamOpenRequest::gains` works exactly as for any other impedance stream:

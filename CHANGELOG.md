@@ -12,6 +12,22 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A failed feedback snapshot read no longer makes a halt or a stream close
+  command an old joint posture** (#127). When the bounded seqlock read
+  failed, the `Supervisor` wrote a joint vector cached from an earlier read to
+  the active sink: the sampler's last trajectory tick (or the zero initialiser)
+  on a halt, the joints of an earlier close in `close_stream`, and the same
+  cache as the leash anchor of a compliant velocity or twist stream. A halt and
+  a close now go through one helper, `Supervisor::hold_joint_sink`: the measured
+  joints on a good read, and on a failed one the new
+  `JointPositionMode::hold_reference()` / `JointImpedanceMode::hold_reference()`,
+  which make `compute()` hold the reference the RT thread already owns. A
+  compliant stream tick whose read failed is skipped. On a failed read an
+  impedance hold keeps its current spring reference, where a good read relaxes
+  it to the measured joints.
+
 ## [2.0.0] — 2026-11-04
 
 A major release. Seven threads of work land together: one gains contract on every
