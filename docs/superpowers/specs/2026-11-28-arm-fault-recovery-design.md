@@ -148,6 +148,11 @@ While `out_of_limits` (or `recovering`):
 Mid-goal excursions in compliant modes are not checked; those modes have their own
 clamps. The check happens at the boundaries above only.
 
+From a run start (`start()`, a reconnect) until the check has run on feedback from that
+run, goals, stream opens and recoveries are refused (`waiting for arm feedback; try
+again`): the snapshot left from before an outage is not where the arm is now. A failed
+feedback read is refused the same way. (#125 review.)
+
 **3. The recovery motion.** `recover_joint_limits()` on the Supervisor, accepted only in
 `out_of_limits` with the link `running`, no contact latch and **no e-stop engaged**. The
 e-stop gate today lives in the `Arbiter`, which wraps the Supervisor's `CommandSink`, so
@@ -162,13 +167,20 @@ through the normal trajectory executor in position mode. State becomes `recoveri
 fault or e-stop during recovery ends it the usual way and the state is re-evaluated at
 the next run start.
 
+The trajectory is built from one feedback read taken after any mode switch has settled,
+never from a position cached by an earlier goal; a failed read ends the recovery without
+motion. A recovery that ends short of its target (a blocked joint, a halt) re-anchors the
+position hold at the measured position, so the arm does not move when the obstruction is
+removed. (#125 review.)
+
 **4. The startup jog.** On the process's **first** successful connect only, if every
 offending joint is within 0.15 rad of its limit, the Supervisor runs the same motion
 without being asked. Anything larger waits for `/recover_joint_limits`. After a fault, a
 clear or a reconnect there is no startup jog. If the e-stop is engaged at first connect,
 there is no startup jog either; the button covers it. This revises driver#116's decided rule
 ("the driver never starts this motion by itself") with this one exception, at Swapnil's
-request: park is about 0.10 rad out, so it qualifies.
+request: park is about 0.10 rad out, so it qualifies. The 0.15 rad cap is checked again
+on the measurement the motion is built from (#125 review).
 
 **RT contract.** The limit check is seven comparisons at boundaries, outside the cycle.
 The clamp change is a few extra comparisons per joint per cycle, no allocation. The motion

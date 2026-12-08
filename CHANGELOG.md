@@ -25,6 +25,14 @@ that heading to the new version and bumps `package.xml`.
   e-stop is engaged. `Supervisor::set_estop_probe` and `Arbiter::estopped()` carry
   the e-stop latch to the Supervisor. Gripper setpoints, e-stop, faults and contact
   detection are unchanged; no change to `GoalResponse` or the result codes.
+  After `start()` and after every reconnect, goals, stream opens and recoveries
+  are refused (`waiting for arm feedback; try again`) until the limits have been
+  checked on feedback from that run; `JointLimitsStatus::checked` reports it. **A
+  caller that starts the Supervisor and sends work at once must wait for
+  `checked`.** A recovery that ends short of its target (a blocked joint, a halt)
+  holds at the measured position, so nothing moves when the obstruction goes.
+- `JointPositionMode::hold_measured()`: drop the target and hold at the next
+  cycle's measured q, without leaving the mode.
 - `benchmark_joint_position`, and `SimTransport::set_position_tracking` for tests.
 
 ### Changed

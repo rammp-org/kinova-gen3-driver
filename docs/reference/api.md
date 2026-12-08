@@ -248,6 +248,7 @@ JointPositionMode(Dynamics& dyn, JointPositionParams p = {});
 void set_target(const JointVec& q_d) noexcept;   // JointTargetSink
 void set_target(const Pose& x_d) noexcept;       // PoseTargetSink — resolved by in-loop IK
 void set_command_timeout(double s) noexcept;
+void hold_measured() noexcept;                   // drop the target, hold where the arm is
 
 bool ik_faulted() const noexcept;   // latched once ik_fault_s of non-convergence elapses
 IkResult last_ik() const noexcept;  // RT-owned, not synchronized
@@ -260,6 +261,13 @@ IK — the cheapest control path in the driver. Implements both
 same in-loop `DiffIkSolver` `JointImpedanceMode` uses, and the result feeds the
 **same** `rate_limit → leash → wrap → clamp` reference pipeline a native joint
 target does, so the pose path inherits the whole safety envelope unchanged.
+
+`hold_measured()` drops the current target and re-anchors the reference at the
+next cycle's measured q, as `on_enter` does, without leaving the mode. It is not
+the same as `set_target(measured q)` for a joint past a limit: the limit clamp
+only lets the reference move inward, so once the reference is ahead of a blocked
+joint, a target back at the measured position is clamped to where the reference
+is. The Supervisor uses it to end a joint-limit recovery that did not arrive.
 `ik_faulted()` is published for the sampler thread to observe: the mode itself
 freezes the reference immediately at 1 kHz on sustained non-convergence,
 independent of anything upstream noticing, and `Supervisor`'s sampler loop then
@@ -897,6 +905,8 @@ floats the arm itself; the `Supervisor` reacts at sampler rate.
 ```cpp
 enum class JointLimitsState { kWithin, kOutOfLimits, kRecovering };
 struct JointLimitsStatus {
+  bool checked;                // false while the link is down, and from a run start
+                               // until that run's feedback has been checked
   JointLimitsState state;
   JointVec overshoot;          // signed, last check: < 0 past lower, > 0 past upper
   JointVec to_go;              // kRecovering: |target - q| per moving joint, live
@@ -911,27 +921,42 @@ JointLimitsStatus Supervisor::joint_limits_status();             // any thread
 ```
 
 The sampler checks measured q against `Dynamics::joint_limits()` at every run
-start (`start()`, `on_link_state(kRunning)`, `clear_contact()`) and every return
-to the idle hold (a goal ends, a cancel, a halt, a stream close), on feedback
+start (`start()`, `on_link_state(kRunning)`), after `clear_contact()` and at
+every return to the idle hold (a goal ends, a cancel, a halt, a stream close), on feedback
 newer than the request, and only at rest: link up, no contact latch, no goal, no
 stream. More than `kLimitTolerance` (0.01 rad) past a limit: `kOutOfLimits`, and
 `on_trajectory_goal` rejects, a goal already ACCEPTed settles `kInvalidGoal`
 with the message, and `on_stream_open` returns `{false, kStreamRejected,
 message}`. Gripper setpoints are unaffected.
 
-`recover_joint_limits()` refuses with `"nothing to recover: every joint is
-within its limits"`, `"a recovery is already running"`, `"arm not ready"`, the
+From `start()` and from every `on_link_state(kRunning)` until the check has run
+on feedback newer than that moment, `checked` is false and goals, stream opens
+and `recover_joint_limits()` are refused with `kNoFeedbackRefusal` (`"waiting
+for arm feedback; try again"`): the snapshot left from before an outage is not
+where the arm is now. A failed snapshot read and a non-finite q are refused the
+same way. A caller that starts the Supervisor and sends work at once waits for
+`checked`.
+
+`recover_joint_limits()` refuses with `kNoFeedbackRefusal`, `"nothing to
+recover: every joint is within its limits"`, `"a recovery is already running"`, `"arm not ready"`, the
 contact refusal or `"e-stop engaged"` (the probe; bringup wires
 `Arbiter::estopped()`). Accepted, the state is `kRecovering` at once and the
-sampler drains an internal goal: `recovery_trajectory()` from measured q (only
-the offending joints, to `kRecoveryMargin` inside, peak `kRecoverySpeed`), in
-position mode, through the normal mode switch and `TrajectoryExecutor`, with
-`kRecoveryPathTolerance`. It never reaches `ActionServerPort`. Its end, or any
+sampler drains an internal goal: `plan_recovery()` from one snapshot read taken
+after the mode switch has settled (only the offending joints, to
+`kRecoveryMargin` inside, peak `kRecoverySpeed`), in position mode, through the
+normal mode switch and `TrajectoryExecutor`, with `kRecoveryPathTolerance`. A
+failed read builds nothing and the recovery ends: it is never built from a q
+cached by an earlier goal. It never reaches `ActionServerPort`. Its end, or any
 halt, re-checks the limits from measured q and bumps `recoveries_done`; a
-client's cancel does not end it. The first check of the process also runs it
-unasked when every overshoot is at most `kStartupJogMax` (0.15 rad) and the probe
-is not engaged; `on_link_state(kFaulted)` or `clear_contact()` before that check,
-and every later check, rule this out. See
+client's cancel does not end it. Unless it ended with every joint within
+`kRecoveryArrivalTolerance` of its target on a good read (`recovery_arrived()`),
+the position
+mode is told to `hold_measured()`, so a blocked joint does not move when it is
+freed. The first check of the process also runs it unasked when every overshoot
+is at most `kStartupJogMax` (0.15 rad) and the probe is not engaged; the cap is
+checked again on the read the motion is built from.
+`on_link_state(kFaulted)` or `clear_contact()` before that check, and every
+later check, rule the jog out. See
 [Fault recovery](../guide/fault-recovery.md).
 
 Thresholds, from `interface/contact.h` and `interface/value_types.h`:
