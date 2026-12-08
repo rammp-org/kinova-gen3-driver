@@ -65,8 +65,11 @@ A program that starts the `Supervisor` and sends work at once has to wait for
 ## Recovering
 
 `Supervisor::recover_joint_limits()` (the node's `/recover_joint_limits`) is
-accepted only while out of limits, with the link running, no contact stop
-latched and the e-stop not engaged. It runs a joint trajectory, in position mode,
+accepted only while out of limits, with the link running, this run's feedback
+checked, no contact stop latched and the e-stop not engaged. With the link down
+it answers `arm not ready`, and before a run's feedback has been checked
+`waiting for arm feedback; try again`; it says "every joint is within its
+limits" only when that has been measured on the current run. It runs a joint trajectory, in position mode,
 through the ordinary trajectory executor:
 
 - only the joints that are out move, each to **0.05 rad** inside the limit it was

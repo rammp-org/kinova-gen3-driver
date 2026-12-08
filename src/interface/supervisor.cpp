@@ -1288,23 +1288,37 @@ JointLimitsStatus Supervisor::joint_limits_status() {
   return s;
 }
 
+// The order is what keeps each answer true. The state says where the arm is only
+// for a run whose feedback has been checked: with the link down, or up and not yet
+// checked, it is the run before's (or the default kWithin), and "every joint is
+// within its limits" would be a claim nobody measured. ready_ is read here, under
+// the lock run starts bump run_gen_ under: a reconnect bumps before it sets ready_,
+// so ready and equal generations together mean this run, checked.
+const char* Supervisor::recover_refusal_locked() const {
+  if (!ready_.load()) return "arm not ready";
+  if (checked_gen_ != run_gen_) return kNoFeedbackRefusal;
+  if (limits_.state == JointLimitsState::kWithin)
+    return "nothing to recover: every joint is within its limits";
+  if (limits_.state == JointLimitsState::kRecovering) return "a recovery is already running";
+  return nullptr;
+}
+
 RecoverResult Supervisor::recover_joint_limits() {
   {
     std::lock_guard<std::mutex> l(limits_mtx_);
-    // The state, and the snapshot read below, may still be the run before's.
-    if (checked_gen_ != run_gen_) return {false, kNoFeedbackRefusal};
-    if (limits_.state == JointLimitsState::kWithin)
-      return {false, "nothing to recover: every joint is within its limits"};
-    if (limits_.state == JointLimitsState::kRecovering)
-      return {false, "a recovery is already running"};
+    if (const char* why = recover_refusal_locked()) return {false, why};
   }
-  if (!ready_.load()) return {false, "arm not ready"};
   if (contact_latched()) return {false, kContactRefusal};
   if (estopped()) return {false, "e-stop engaged"};
   JointFeedback fb;
   if (!snap_.load(fb)) return {false, "no feedback this instant; try again"};
-  if (!queue_recovery(fb.q, false))
-    return {false, "nothing to recover: every joint is within its limits"};
+  if (!queue_recovery(fb.q, false)) {
+    // The state moved since the look above (a check, another caller, a drop): say
+    // why as it stands now, not that the joints are within.
+    std::lock_guard<std::mutex> l(limits_mtx_);
+    const char* why = recover_refusal_locked();
+    return {false, why ? why : "the arm state changed; try again"};
+  }
   std::array<bool, kinova::kNumJoints> moving;
   {
     std::lock_guard<std::mutex> l(limits_mtx_);

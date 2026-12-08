@@ -915,3 +915,79 @@ TEST(JointLimitsSupervisor, ThroughArmLinkNothingIsAdmittedOnThePreOutageSnapsho
   ASSERT_TRUE(r.snap.load(after));
   EXPECT_NEAR(after.q[kJ], -2.86, 1e-9);
 }
+
+// --- recover_joint_limits() says "every joint is within its limits" only of a run
+// whose feedback has been checked. With the link down, or up and not yet checked,
+// the state is the run before's (or the default) and says nothing about the arm now.
+// No RT loop: feed() is the arm's feedback. ---
+
+TEST(JointLimitsSupervisor, RecoverRefusalNeverVouchesForAnUncheckedRun) {
+  const std::string within = "nothing to recover: every joint is within its limits";
+  Fix f(q_with(0.0));
+  // The default state is kWithin. Not started, then started with no feedback.
+  EXPECT_EQ(f.sup.recover_joint_limits().message, kNoFeedbackRefusal);
+  f.sup.start();
+  std::this_thread::sleep_for(20ms);
+  ASSERT_EQ(f.sup.joint_limits_status().state, JointLimitsState::kWithin);
+  EXPECT_EQ(f.sup.recover_joint_limits().message, kNoFeedbackRefusal);
+
+  // Checked and healthy: now it is a measurement.
+  f.feed();
+  ASSERT_TRUE(f.wait_checked(true, 500ms));
+  EXPECT_EQ(f.sup.recover_joint_limits().message, within);
+
+  // Link down: the state is still kWithin, and it is the last run's.
+  f.sup.on_link_state(LinkState::kConnecting);
+  ASSERT_EQ(f.sup.joint_limits_status().state, JointLimitsState::kWithin);
+  EXPECT_EQ(f.sup.recover_joint_limits().message, "arm not ready");
+  f.sup.on_link_state(LinkState::kFaulted);
+  EXPECT_EQ(f.sup.recover_joint_limits().message, "arm not ready");
+
+  // Back up, the arm moved out during the outage, no feedback yet.
+  f.sim.set_joint_positions(q_with(-2.86));
+  f.sup.on_link_state(LinkState::kRunning);
+  std::this_thread::sleep_for(20ms);
+  ASSERT_EQ(f.sup.joint_limits_status().state, JointLimitsState::kWithin);
+  RecoverResult rr = f.sup.recover_joint_limits();
+  EXPECT_FALSE(rr.accepted);
+  EXPECT_EQ(rr.message, kNoFeedbackRefusal);
+
+  // Checked and recoverable.
+  f.feed();
+  ASSERT_TRUE(f.wait_checked(true, 500ms));
+  ASSERT_EQ(f.sup.joint_limits_status().state, JointLimitsState::kOutOfLimits);
+  rr = f.sup.recover_joint_limits();
+  EXPECT_TRUE(rr.accepted) << rr.message;
+  EXPECT_EQ(rr.message, "moving joint 4 back inside its limits");
+  EXPECT_EQ(f.sup.recover_joint_limits().message, "a recovery is already running");
+}
+
+// Never checked and the link down: the link is the answer, not the feedback.
+TEST(JointLimitsSupervisor, RecoverRefusalNamesTheLinkBeforeTheFeedback) {
+  Fix f(q_with(0.0));
+  f.sup.start();
+  f.sup.on_link_state(LinkState::kConnecting);
+  EXPECT_EQ(f.sup.recover_joint_limits().message, "arm not ready");
+}
+
+// The state changes between recover_joint_limits()'s first look and its queueing
+// (here: a second caller gets in, from the e-stop probe, which runs in that gap).
+// The refusal is the one for the state it lost to, not "within its limits": the
+// joint is 0.20 rad out the whole time.
+TEST(JointLimitsSupervisor, RecoverRefusalAfterLosingARaceIsStillTrue) {
+  Fix f(q_with(-2.86));
+  std::atomic<int> calls{0};
+  RecoverResult inner;
+  f.sup.set_estop_probe([&] {
+    if (calls.fetch_add(1) == 1) inner = f.sup.recover_joint_limits();
+    return false;
+  });
+  f.sup.start();
+  f.feed();
+  ASSERT_TRUE(f.wait_state(JointLimitsState::kOutOfLimits, 500ms));
+  ASSERT_EQ(calls.load(), 1);  // the startup check's
+  const RecoverResult outer = f.sup.recover_joint_limits();
+  EXPECT_TRUE(inner.accepted) << inner.message;
+  EXPECT_FALSE(outer.accepted);
+  EXPECT_EQ(outer.message, "a recovery is already running");
+}

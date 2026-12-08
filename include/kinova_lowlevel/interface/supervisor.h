@@ -248,6 +248,9 @@ class Supervisor : public CommandSink,
   // False: not built, and the recovery must end.
   bool build_recovery(Inbound& in, JointVec& q_meas);
   void finish_recovery();
+  // Why recover_joint_limits() is refused on the limits state, or null when a joint
+  // is out and this run has measured it. Caller holds limits_mtx_.
+  const char* recover_refusal_locked() const;
   void set_limits_locked(const JointVec& overshoot);  // caller holds limits_mtx_
   std::optional<std::string> limits_refusal();        // any thread
   bool estopped() const { return estop_probe_ && estop_probe_(); }

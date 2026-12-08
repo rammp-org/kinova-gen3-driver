@@ -937,10 +937,12 @@ where the arm is now. A failed snapshot read and a non-finite q are refused the
 same way. A caller that starts the Supervisor and sends work at once waits for
 `checked`.
 
-`recover_joint_limits()` refuses with `kNoFeedbackRefusal`, `"nothing to
-recover: every joint is within its limits"`, `"a recovery is already running"`, `"arm not ready"`, the
-contact refusal or `"e-stop engaged"` (the probe; bringup wires
-`Arbiter::estopped()`). Accepted, the state is `kRecovering` at once and the
+`recover_joint_limits()` refuses, in this order, with `"arm not ready"`,
+`kNoFeedbackRefusal`, `"nothing to recover: every joint is within its limits"`,
+`"a recovery is already running"`, the contact refusal or `"e-stop engaged"`
+(the probe; bringup wires `Arbiter::estopped()`). The order matters: "within its
+limits" is only ever said of a run whose feedback has been checked, never of the
+state left by the run before. Accepted, the state is `kRecovering` at once and the
 sampler drains an internal goal: `plan_recovery()` from one snapshot read taken
 after the mode switch has settled (only the offending joints, to
 `kRecoveryMargin` inside, peak `kRecoverySpeed`), in position mode, through the
