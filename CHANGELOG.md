@@ -12,6 +12,8 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-12-08
+
 ### Added
 
 - Joint-limit recovery (rammp-deployments#147). The `Supervisor` checks measured q
@@ -19,7 +21,8 @@ that heading to the new version and bumps `package.xml`.
   more than 0.01 rad past a limit refuses goals and stream opens, naming the joint
   (`joint 4 is 0.104 rad past its lower limit; call /recover_joint_limits`), until
   `Supervisor::recover_joint_limits()` moves only the offending joints to 0.05 rad
-  inside at 0.1 rad/s on the ordinary trajectory path. `joint_limits_status()`
+  inside. The recovery trajectory plans for a peak of 0.1 rad/s. After a scheduling
+  delay, individual commands can catch up faster than that planned speed. `joint_limits_status()`
   reports the state. At the first connect of the process, offsets up to 0.15 rad
   are recovered without being asked (park is about 0.10 rad out), unless the
   e-stop is engaged. `Supervisor::set_estop_probe` and `Arbiter::estopped()` carry
@@ -583,7 +586,8 @@ full list, and none of these are API:
 - A KORTEX-enabled `install()` bakes the build machine's SDK path into the
   exported target, so it is not relocatable ([#50]).
 
-[Unreleased]: https://github.com/rammp-org/kinova-gen3-driver/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/rammp-org/kinova-gen3-driver/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/rammp-org/kinova-gen3-driver/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/rammp-org/kinova-gen3-driver/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/rammp-org/kinova-gen3-driver/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/rammp-org/kinova-gen3-driver/compare/v1.1.0...v1.1.1
