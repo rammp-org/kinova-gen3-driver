@@ -23,11 +23,21 @@ inline constexpr double kStartupJogMax = 0.15;  // rad
 // The recovery's divergence guard: a blocked joint ends it instead of the leash
 // holding it against the obstruction for the whole duration.
 inline constexpr double kRecoveryPathTolerance = 0.2;  // rad
+// A recovery has arrived when every joint is within this of where it was sent.
+// Otherwise it ends holding where the arm is, not at the target it fell short of.
+inline constexpr double kRecoveryArrivalTolerance = 0.01;  // rad
+// Why motion is refused while there is no measurement to check against the limits.
+inline constexpr const char* kNoFeedbackRefusal = "waiting for arm feedback; try again";
 
 enum class JointLimitsState { kWithin, kOutOfLimits, kRecovering };
 const char* to_string(JointLimitsState s);
 
 struct JointLimitsStatus {
+  // False while the link is down, and from a run start (start(), a reconnect) until
+  // the limits have been checked on feedback from that run. Goals, stream opens and
+  // recoveries are refused meanwhile, and the fields below are still the previous
+  // run's.
+  bool checked = false;
   JointLimitsState state = JointLimitsState::kWithin;
   // Signed, as of the last check: < 0 past the lower limit, > 0 past the upper.
   JointVec overshoot = JointVec::Zero();
@@ -61,5 +71,24 @@ JointVec recovery_target(const JointVec& q, const JointVec& lo, const JointVec& 
 // whose peak speed is 1.5 |d| / T), T = 1.5 max|d| / kRecoverySpeed. Empty when
 // nothing is out.
 Trajectory recovery_trajectory(const JointVec& q, const JointVec& lo, const JointVec& hi);
+// The recovery built from ONE measurement, or nothing (empty). `loaded` says whether
+// q was read: on a failed read nothing is built whatever q holds, because a joint the
+// recovery leaves alone is commanded to stay AT q, and q is then an old posture.
+// Nothing either when q is not finite, and when `startup` (the unprompted jog) and a
+// joint is more than kStartupJogMax out: the cap is for the posture the motion starts
+// from, which may not be the one the startup check read.
+Trajectory plan_recovery(bool loaded, const JointVec& q, const JointVec& lo, const JointVec& hi,
+                         bool startup);
+// A recovery sent to `target` has ended with the arm at q: no joint is out and every
+// joint is within kRecoveryArrivalTolerance of its target. `loaded` as in
+// plan_recovery: a q that was not read has not arrived anywhere.
+bool recovery_arrived(bool loaded, const JointVec& q, const JointVec& target, const JointVec& lo,
+                      const JointVec& hi);
+// Why a goal or a stream open is refused, or empty. `s` is the Supervisor's status;
+// `loaded` and q are the latest feedback read, checked as well because the state
+// lags a return to idle by a few ms. No answer without a measurement: an unchecked
+// run, a failed read and a non-finite q all refuse with kNoFeedbackRefusal.
+std::string limits_refusal_message(const JointLimitsStatus& s, bool loaded, const JointVec& q,
+                                   const JointVec& lo, const JointVec& hi);
 
 }  // namespace kinova::interface

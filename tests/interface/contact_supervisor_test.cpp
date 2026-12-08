@@ -25,6 +25,7 @@
 #include "kinova_lowlevel/interface/supervisor.h"
 #include "kinova_lowlevel/rt_executor.h"
 #include "kinova_lowlevel/sim_transport.h"
+#include "limits_checked.h"
 using namespace kinova;
 using namespace kinova::interface;
 
@@ -248,6 +249,7 @@ TEST(ContactSupervisor, InFlightGoalSettlesContactStop) {
   ContactFix f;
   f.sup.start();
   f.run_rt();
+  ASSERT_TRUE(wait_limits_checked(f.sup));
   const TrajectoryGoal g = f.ramp_goal();
   ASSERT_EQ(f.sup.on_trajectory_goal(g), GoalResponse::kAccept);
   f.sup.on_trajectory_accepted(id_of(1), g);
@@ -336,7 +338,8 @@ TEST(ContactSupervisor, ClearBeforeTheSamplerSawTheLatchStillSettlesTheGoal) {
   ContactFix f;  // sampler not started: an accepted goal waits in the inbox
   f.exec.request_mode(&f.pos);
   const TrajectoryGoal g = f.ramp_goal();
-  ASSERT_EQ(f.sup.on_trajectory_goal(g), GoalResponse::kAccept);
+  // Straight to the accepted callback, which is what queues it: on_trajectory_goal
+  // admits nothing before the sampler has checked the run's first feedback.
   f.sup.on_trajectory_accepted(id_of(3), g);
   f.run_rt();
   sleep_ms(300);
@@ -356,6 +359,7 @@ TEST(ContactSupervisor, ClearDuringAModeSettleNeverDrivesAPreTripGoal) {
   ContactFix f(1.0);
   f.sup.start();
   f.run_rt();
+  ASSERT_TRUE(wait_limits_checked(f.sup));
   // Into impedance first, so the position goal below switches modes.
   StreamOpenRequest r;
   r.control_mode = ControlModeKind::kImpedance;
@@ -420,6 +424,10 @@ TEST(ContactSupervisor, StreamOpenAtTripClosesWithCauseContact) {
   EXPECT_EQ(f.sup.stream_close_cause(), StreamCloseCause::kContact);
 
   ContactFix g;
+  g.sup.start();
+  JointFeedback first;
+  g.tap.receive(first);  // no RT loop here: the run's first feedback, by hand
+  ASSERT_TRUE(wait_limits_checked(g.sup));
   ASSERT_TRUE(g.sup.on_stream_open(r).accepted);
   g.sup.on_halt(HaltReason::kEmergencyStop);
   EXPECT_FALSE(g.sup.stream_is_open());

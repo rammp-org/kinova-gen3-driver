@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+
+#include "kinova_lowlevel/units.h"  // wrap_to_pi
 namespace kinova::interface {
 
 const char* to_string(JointLimitsState s) {
@@ -83,6 +85,33 @@ Trajectory recovery_trajectory(const JointVec& q, const JointVec& lo, const Join
   tr.points.push_back({q, 0.0});
   tr.points.push_back({target, 1.5 * d / kRecoverySpeed});
   return tr;
+}
+
+Trajectory plan_recovery(bool loaded, const JointVec& q, const JointVec& lo, const JointVec& hi,
+                         bool startup) {
+  if (!loaded || !q.allFinite()) return {};
+  if (startup && limit_overshoot(q, lo, hi).cwiseAbs().maxCoeff() > kStartupJogMax) return {};
+  return recovery_trajectory(q, lo, hi);
+}
+
+bool recovery_arrived(bool loaded, const JointVec& q, const JointVec& target, const JointVec& lo,
+                      const JointVec& hi) {
+  if (!loaded || !q.allFinite() || any_out(limit_overshoot(q, lo, hi))) return false;
+  for (int i = 0; i < kNumJoints; ++i) {
+    double d = q[i] - target[i];
+    // A continuous joint's measurement wraps; a recovery never moves one.
+    if (!std::isfinite(lo[i]) && !std::isfinite(hi[i])) d = wrap_to_pi(d);
+    if (std::abs(d) > kRecoveryArrivalTolerance) return false;
+  }
+  return true;
+}
+
+std::string limits_refusal_message(const JointLimitsStatus& s, bool loaded, const JointVec& q,
+                                   const JointVec& lo, const JointVec& hi) {
+  if (!s.checked) return kNoFeedbackRefusal;
+  if (s.state != JointLimitsState::kWithin) return s.message;
+  if (!loaded || !q.allFinite()) return kNoFeedbackRefusal;
+  return out_of_limits_message(limit_overshoot(q, lo, hi));
 }
 
 }  // namespace kinova::interface
