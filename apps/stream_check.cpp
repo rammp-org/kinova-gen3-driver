@@ -368,6 +368,12 @@ int main(int argc, char** argv) {
   std::atomic<bool> stop{false};
   std::thread rt([&] { ex.run(stop); });
 
+  // The Supervisor admits nothing until it has checked the joint limits on this
+  // run's feedback, a few ms after the loop's first exchange. If that never comes,
+  // the open below is refused and says so.
+  for (int i = 0; i < 2000 && !sup.joint_limits_status().checked; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
   StreamOpenRequest open_req;
   open_req.kind = kind;
   open_req.control_mode = mode;

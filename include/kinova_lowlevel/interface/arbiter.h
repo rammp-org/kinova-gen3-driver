@@ -38,6 +38,9 @@ class Arbiter : public CommandSink, public StreamSink, public GripperSink, publi
   void estop() override;
   void estop_clear() override;
   ArbitrationStatus status() const override;
+  // The e-stop latch alone, without m_: safe from a thread that a delegated call
+  // holding m_ may be waiting on (the Supervisor's sampler).
+  bool estopped() const noexcept { return estopped_.load(std::memory_order_acquire); }
 
   // CommandSink
   GoalResponse on_trajectory_goal(const TrajectoryGoal&) override;

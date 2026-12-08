@@ -6,6 +6,7 @@
 
 #include "fixtures.h"
 #include "interface/fake_backend.h"
+#include "interface/limits_checked.h"
 #include "kinova_lowlevel/cartesian_impedance_mode.h"
 #include "kinova_lowlevel/contact_monitor.h"
 #include "kinova_lowlevel/dynamics.h"
@@ -824,6 +825,14 @@ TEST(RtSafety, SupervisorInLoopNoMajorFaultsSteadyState) {
   });
 
   sup.start();  // requests position mode; spawns sampler + pump threads now
+  // Nothing is admitted until the limits have been checked on this run's feedback
+  // (JointLimitsStatus::checked). The loop is not running yet, so hand the sampler
+  // the arm's first frame here.
+  {
+    JointFeedback first;
+    tap.receive(first);
+  }
+  ASSERT_TRUE(interface::wait_limits_checked(sup));
 
   // Long ramp (5s) so it is still executing across the whole warm-up + measured
   // window below: the sampler keeps ticking pos.set_target() and the pump keeps
@@ -932,6 +941,14 @@ TEST(RtSafety, SupervisorStreamingInLoopNoMajorFaultsSteadyState) {
   });
 
   sup.start();  // requests position mode; spawns sampler + pump threads now
+  // Nothing is admitted until the limits have been checked on this run's feedback
+  // (JointLimitsStatus::checked). The loop is not running yet, so hand the sampler
+  // the arm's first frame here.
+  {
+    JointFeedback first;
+    tap.receive(first);
+  }
+  ASSERT_TRUE(interface::wait_limits_checked(sup));
 
   StreamOpenRequest r;
   r.kind = SetpointKind::kJointPosition;

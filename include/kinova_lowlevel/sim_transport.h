@@ -69,6 +69,9 @@ class SimTransport : public Transport {
   // Teleport the arm (a move made while the driver was not commanding). Call only
   // while nothing is running the transport.
   void set_joint_positions(const JointVec& q) { state_.q = q; }
+  // An ideal position servo: while on, a kPosition command moves the joints there in
+  // the same cycle. Off by default, where q only changes through set_joint_positions.
+  void set_position_tracking(bool on) { position_tracking_ = on; }
   // Call counts.
   std::atomic<int> connects{0}, low_level_entries{0}, releases{0}, shutdowns{0}, clears{0};
 
@@ -83,7 +86,8 @@ class SimTransport : public Transport {
   float gripper_lag_ = 1.0f;     // default: reach the target in one cycle (old behaviour)
   float gripper_block_ = -1.0f;  // no object
   std::atomic<int> fail_connects_{0}, fail_health_{0}, clear_lag_{0}, lag_left_{0};
-  std::atomic<bool> arm_fault_{false}, fault_sticky_{false}, low_level_fb_{true};
+  std::atomic<bool> arm_fault_{false}, fault_sticky_{false}, low_level_fb_{true},
+      position_tracking_{false};
   std::function<void()> on_exchange_;
   std::function<void(const JointVec&, JointVec&)> gravity_;
   Seqlock<JointVec> tau_ext_;

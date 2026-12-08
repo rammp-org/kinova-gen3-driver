@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 #include "kinova_lowlevel/gripper_controller.h"
 #include "kinova_lowlevel/interface/contact.h"
 #include "kinova_lowlevel/interface/gains.h"
+#include "kinova_lowlevel/interface/joint_limits.h"
 #include "kinova_lowlevel/interface/ports.h"
 #include "kinova_lowlevel/interface/streaming_session.h"
 #include "kinova_lowlevel/interface/trajectory_executor.h"
@@ -156,6 +158,36 @@ class Supervisor : public CommandSink,
   // the sampler, which hands this one value to every consumer each tick.
   double applied_speed_scale() const { return speed_applied_.load(); }
 
+  // Joint limits (design 2026-11-28-arm-fault-recovery). Measured q is checked against
+  // the URDF limits at every run start (start(), on_link_state(kRunning)), after a
+  // contact clear and at every return to the idle hold. A joint more than kLimitTolerance past
+  // a limit puts the Supervisor out of limits: goals and stream opens are refused,
+  // naming the joint, until recover_joint_limits() has moved it back. Gripper
+  // setpoints, e-stop, faults and contact detection are unaffected. At the first
+  // connect of the process only, offsets up to kStartupJogMax are recovered without
+  // being asked (the startup jog), unless the e-stop is engaged.
+  //
+  // After start() and after every reconnect, goals, stream opens and recoveries are
+  // also refused (kNoFeedbackRefusal) until the check has run on feedback from that
+  // run: the snapshot left over from before an outage is not a measurement of where
+  // the arm is now. JointLimitsStatus::checked says which side of that it is.
+  //
+  // A recovery that ends anywhere but where it was sent (blocked, halted, the
+  // divergence guard) holds where the arm is; see JointPositionMode::hold_measured.
+  //
+  // The e-stop latch lives in the Arbiter, upstream of this class. Set before
+  // start(); unset means never engaged. bringup: [&arb] { return arb.estopped(); }.
+  void set_estop_probe(std::function<bool()> engaged) { estop_probe_ = std::move(engaged); }
+  // Any thread. Refused unless out of limits, the link is running, this run's
+  // feedback has been checked, no contact stop is latched and the e-stop is not
+  // engaged. Accepted: kRecovering at once; the motion is
+  // a slow position-mode trajectory of only the offending joints, run by the sampler on
+  // the ordinary trajectory path. Its end re-checks the limits and bumps
+  // JointLimitsStatus::recoveries_done; a halt of any kind ends it the same way.
+  RecoverResult recover_joint_limits();
+  // Any thread. While kRecovering, to_go and message come from the latest feedback.
+  JointLimitsStatus joint_limits_status();
+
   // Test/diagnostic: is a streaming session currently admitting setpoints?
   bool stream_is_open() const { return stream_open_.load(); }
   // Why the last session ended. Distinct causes because a client cannot otherwise
@@ -172,6 +204,12 @@ class Supervisor : public CommandSink,
     // sampler settles it kHalted with `why` instead of running it.
     bool halted = false;
     HaltReason why = HaltReason::kOwnershipRevoked;
+    // A joint-limit recovery, not a client goal: settled into the limits state,
+    // never through action_. The sampler builds its trajectory when it drains it.
+    bool recovery = false;
+    // A recovery nobody asked for (the startup jog): capped at kStartupJogMax, on
+    // the measurement its trajectory is built from.
+    bool startup = false;
   };
   void sampler_loop();
   void pump_loop();
@@ -192,6 +230,30 @@ class Supervisor : public CommandSink,
   // they are already mutually exclusive by the goal/stream gating, but that
   // argument is three files wide; the mutex makes it local. Never on the RT path.
   void apply_impedance_gains(const ImpedanceGains& s);
+  // Joint limits; see recover_joint_limits(). Sampler-only unless noted.
+  void settle_goal(const GoalId& id, bool recovery, const TrajectoryResult& r);
+  // Any thread. run_start: a new executor run, so nothing is admitted until the
+  // check has run on its feedback.
+  void arm_limits_check(bool run_start = false);
+  // q read for the check picked up at run generation `gen`. False: not evaluated (a
+  // recovery is queued, or a run start landed since).
+  bool check_limits(const JointVec& q, uint64_t gen);
+  bool queue_recovery(const JointVec& q, bool startup);  // any thread; false unless kOutOfLimits
+  bool limits_checked();                                 // any thread
+  // May a recovery start now? Asked again at every step between accept and motion.
+  bool recovery_allowed() {
+    return ready_.load() && !contact_latched() && !estopped() && limits_checked();
+  }
+  // Fill in a recovery's trajectory from one fresh read, which becomes q_meas.
+  // False: not built, and the recovery must end.
+  bool build_recovery(Inbound& in, JointVec& q_meas);
+  void finish_recovery();
+  // Why recover_joint_limits() is refused on the limits state, or null when a joint
+  // is out and this run has measured it. Caller holds limits_mtx_.
+  const char* recover_refusal_locked() const;
+  void set_limits_locked(const JointVec& overshoot);  // caller holds limits_mtx_
+  std::optional<std::string> limits_refusal();        // any thread
+  bool estopped() const { return estop_probe_ && estop_probe_(); }
 
   JointPositionMode& pos_;
   JointImpedanceMode& imp_;
@@ -313,6 +375,25 @@ class Supervisor : public CommandSink,
 
   // Written by on_link_state; read by the goal/stream/gripper pre-checks.
   std::atomic<bool> ready_{true};
+
+  // Joint limits. limits_mtx_ is a leaf: nothing else is ever taken under it.
+  std::function<bool()> estop_probe_;  // set before start(), read-only after
+  std::mutex limits_mtx_;
+  JointLimitsStatus limits_;                                // guarded by limits_mtx_
+  JointVec recovery_target_ = JointVec::Zero();             // guarded by limits_mtx_
+  std::array<bool, kinova::kNumJoints> recovery_moving_{};  // guarded by limits_mtx_
+  // A check is due on feedback newer than snapshot version limits_check_after_.
+  std::atomic<bool> limits_check_pending_{false};
+  uint32_t limits_check_after_ = 0;  // guarded by limits_mtx_
+  // Run starts so far, and the one whose feedback the limits were last checked on.
+  // Unequal: this run is unchecked. Both guarded by limits_mtx_, so a check that
+  // read the previous run's feedback can never mark a newer run checked.
+  uint64_t run_gen_ = 1;
+  uint64_t checked_gen_ = 0;
+  // The startup jog: only the first check of the process, and not once the link has
+  // faulted, a contact stop been cleared, or a goal or stream started before it.
+  std::atomic<bool> startup_jog_eligible_{true};
+  bool active_recovery_ = false;  // sampler-only: the active goal is a recovery
 
   std::atomic<bool> running_{false};
   std::thread sampler_, pump_;
