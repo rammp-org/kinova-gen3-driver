@@ -176,6 +176,28 @@ to stderr. Confirm with:
 ps -eLo tid,cls,rtprio,psr,comm | grep FF   # the RT loop and the UDP receive thread, both on core 11
 ```
 
+The `Supervisor`'s sampler thread is the third thread that needs a priority. It
+evaluates the planned trajectory and integrates velocity and twist streams, and
+hands the active mode one target per millisecond. It runs on the shared cores.
+As a normal thread it competes with everything else on the host, and each tick
+it loses is a target held too long: the mode's rate limiter brakes the arm and
+then lets it catch up, which shows as rough motion. `Supervisor::start()` raises
+it to `SCHED_FIFO` `SupervisorConfig::sampler_priority` (default 5) and leaves
+it unpinned. It prints the outcome to stderr. The same `ps` line shows it at
+`rtprio` 5 on a core other than 11.
+
+Measured on a Jetson AGX Orin at 57–67% CPU, through microwave open and close
+motions on the real arm:
+
+| Sampler thread | Waiting to run | Ticks per second | Stalls over 5 ms, per second of motion | Longest stall |
+|---|---|---|---|---|
+| Normal | 92–136 ms/s | 847–886 | 4.0 | 15.0 ms |
+| `SCHED_FIFO` 5 | 0 ms/s | 963–1,020 | 0 | 2.2 ms |
+
+A stall is a jump in the trajectory clock between two consecutive action
+feedback messages, which the sampler publishes once per tick. The RT loop's
+late-cycle count was the same in both runs.
+
 ## D. Validate — measure, don't assume
 
 Install the standard RT latency probe and get a number:
