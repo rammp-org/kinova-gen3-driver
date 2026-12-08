@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <thread>
+#include <vector>
 
 #include "fake_backend.h"
 #include "kinova_lowlevel/arm_link.h"
@@ -35,10 +36,21 @@ JointFeedback feedback(const JointVec& q) {
   return f;
 }
 
+using Clock = std::chrono::steady_clock;
+
+// One exchange as the arm saw it: where it was, and when on the steady clock. The
+// time is taken on entry, so everything the position reflects happened before it.
+struct Sample {
+  Clock::time_point t;
+  JointVec q;
+};
+
 // An obstruction on joint 4, between the driver and the sim's ideal position servo:
 // while `at` is set, a position command further inward (+) than it stops there, so
 // the joint stays put however far the reference runs ahead, and goes wherever the
 // command says the cycle the wall is taken away. Atomic: flipped while the loop runs.
+// It also keeps the trace of every exchange (the first 16 s at 1 kHz), which is the
+// only place a test can put a clock on a sample without touching the driver.
 struct Wall : Transport {
   explicit Wall(Transport& in) : inner(in) {}
   void put(double q) { at.store(q); }
@@ -58,7 +70,16 @@ struct Wall : Transport {
     inner.set_actuator_modes(m, &h);
   }
   void exchange(const JointCommand& c, JointFeedback& fb) override {
+    const Clock::time_point t = Clock::now();
     inner.exchange(blocked(c), fb);
+    const size_t n = traced.load(std::memory_order_relaxed);
+    if (n == trace.size()) return;
+    trace[n] = {t, fb.q};
+    traced.store(n + 1, std::memory_order_release);
+  }
+  // The exchanges so far. Entries below `traced` are never written again.
+  std::vector<Sample> samples() const {
+    return {trace.begin(), trace.begin() + long(traced.load(std::memory_order_acquire))};
   }
   void send(const JointCommand& c) override { inner.send(blocked(c)); }
   void receive(JointFeedback& fb) override { inner.receive(fb); }
@@ -68,6 +89,8 @@ struct Wall : Transport {
   void clear_faults() override { inner.clear_faults(); }
   Transport& inner;
   std::atomic<double> at{std::numeric_limits<double>::quiet_NaN()};
+  std::vector<Sample> trace = std::vector<Sample>(1u << 14);
+  std::atomic<size_t> traced{0};
 };
 
 // SimTransport (ideal position servo) -> Wall -> GripperController -> FeedbackTap ->
@@ -169,48 +192,190 @@ TrajectoryGoal position_goal(const JointVec& from) {
   return g;
 }
 
-// Polls measured q every 1 ms until `done` or the timeout and checks the recovery
-// envelope: joints other than kJ never move, kJ moves monotonically toward `inward`
-// (+1 for a lower-limit recovery), and no 50-cycle window is faster than the bound.
-// Windows are timed by the RT loop's frame counter (1 ms per frame), not this
-// thread's clock: a snapshot can be a cycle old at either end of a poll.
+// The sampler publishes a limits state and only then calls the e-stop probe, so a
+// test that has seen the state has not yet seen that call. Waits for the n-th.
+bool wait_calls(const std::atomic<int>& calls, int n, std::chrono::milliseconds timeout) {
+  const auto end = Clock::now() + timeout;
+  while (calls.load() < n && Clock::now() < end) std::this_thread::sleep_for(100us);
+  return calls.load() >= n;
+}
+
+// --- The recovery envelope, checked on the trace of a run. ---
+//
+// The plan for joint 4 from q0 to `target` is a cubic with zero end velocities that
+// lasts T = 1.5 d / kRecoverySpeed, which is what makes its peak speed kRecoverySpeed
+// (JointLimits.RecoveryTrajectorySpeedBound pins that on the plan itself, with no
+// clock in it). Here it is written out again, from the constant alone, as what the
+// arm is held against.
+//
+// The driver follows that plan on wall time: the trajectory clock starts no earlier
+// than the recovery was asked for and never runs faster than the wall clock, and the
+// arm only ever moves to where the plan has already been. A late thread makes the
+// arm late. Nothing makes it early. So:
+//
+//   ahead of the plan   never, by any amount (1e-9 rad is arithmetic). This is the
+//                       speed bound and the duration bound in one: at wall time t
+//                       after being asked the arm has gone no further than the plan
+//                       has by t, and it cannot arrive before T.
+//   behind the plan     by scheduling only, and by no more than kMaxBehind.
+//
+// Over any stretch of wall time the arm therefore covers at most what the plan covers
+// in it plus the distance it was behind at the start of it: it is faster than
+// kRecoverySpeed only while catching up (the position mode closes on a target that
+// jumped at its own rate limit), and by no more than kMaxBehind in all.
+//
+// What this replaced divided distance by frames x 1 ms. A loop that is not on an RT
+// kernel loses frames and does not make them up (rt_executor resyncs after an
+// overrun), so 50 frames that took 53 ms read as 0.106 rad/s from an arm doing 0.100.
+//
+// kMaxBehind is the one allowance for the machine, and it is a distance, not a
+// speed: how far scheduling may leave the arm behind the plan, which is also all it
+// can then make up faster than the plan. Measured with this check on x86_64 under
+// SCHED_OTHER, 864 runs each on 2b25702 and on this tree, which agree:
+//   an idle machine                             0.3 to 0.5 mrad (the 3 to 5 ms from
+//                                               the request to the first command)
+//   48 or 96 copies of the test at once,
+//   12 pinned to 2 cores, 16 pinned to 4,
+//   or one beside 4 busy loops on 2 cores       under 1 mrad
+//   24 copies pinned to 1 core                  4 mrad
+// and never ahead. 20 mrad is 200 ms of plan at full speed.
+constexpr double kMaxBehind = 0.02;  // rad
+
 struct Envelope {
   bool ok = true;
   std::string why;
+  double ahead = 0.0;       // furthest ahead of the plan, rad
+  double behind = 0.0;      // furthest behind it
+  double arrived_s = -1.0;  // from `asked` to the first sample at the target
 };
-Envelope watch(Fix& f, const JointVec& q0, double inward, std::function<bool()> done,
-               std::chrono::milliseconds timeout) {
+double plan_duration(double q0, double target) {
+  return 1.5 * std::abs(target - q0) / kRecoverySpeed;
+}
+double plan_at(double q0, double target, double t_s) {
+  const double u = std::min(1.0, std::max(0.0, t_s / plan_duration(q0, target)));
+  return q0 + (target - q0) * (3.0 * u * u - 2.0 * u * u * u);
+}
+// Joints other than kJ never move, kJ never moves back out, and kJ keeps to the plan
+// that starts at `asked`, the last moment before the recovery could have begun.
+Envelope check_envelope(const std::vector<Sample>& trace, Clock::time_point asked,
+                        const JointVec& q0, double target) {
   Envelope e;
-  const auto end = std::chrono::steady_clock::now() + timeout;
-  JointVec prev = q0;
-  JointFeedback win = f.fb();
-  while (std::chrono::steady_clock::now() < end && !done()) {
-    std::this_thread::sleep_for(1ms);
-    const JointFeedback now = f.fb();
-    const JointVec& q = now.q;
+  const auto fail = [&e](const std::string& why) {
+    if (e.ok) e.why = why;
+    e.ok = false;
+  };
+  const double inward = target > q0[kJ] ? 1.0 : -1.0;
+  double prev = q0[kJ], ahead_at = 0.0, behind_at = 0.0;
+  for (const Sample& s : trace) {
+    if (s.t < asked) continue;
+    const double t = std::chrono::duration<double>(s.t - asked).count();
     for (int i = 0; i < kNumJoints; ++i)
-      if (i != kJ && std::abs(q[i] - q0[i]) > 1e-9) {
-        e.ok = false;
-        e.why = "joint index " + std::to_string(i) + " moved";
-      }
-    if ((q[kJ] - prev[kJ]) * inward < -1e-9) {
-      e.ok = false;
-      e.why = "joint 4 moved outward";
-    }
-    if (now.frame_id >= win.frame_id + 50) {
-      const double dt = 0.001 * double(now.frame_id - win.frame_id);
-      const double v = std::abs(q[kJ] - win.q[kJ]) / dt;
-      if (v > kRecoverySpeed * 1.05) {
-        e.ok = false;
-        e.why = "joint 4 faster than the recovery bound: " + std::to_string(v) + " rad/s";
-      }
-      win = now;
-    }
-    prev = q;
+      if (i != kJ && std::abs(s.q[i] - q0[i]) > 1e-9)
+        fail("joint index " + std::to_string(i) + " moved");
+    if ((s.q[kJ] - prev) * inward < -1e-9) fail("joint 4 moved outward");
+    prev = s.q[kJ];
+    const double behind = (plan_at(q0[kJ], target, t) - s.q[kJ]) * inward;
+    if (behind > e.behind) e.behind = behind, behind_at = t;
+    if (-behind > e.ahead) e.ahead = -behind, ahead_at = t;
+    if (e.arrived_s < 0.0 && std::abs(s.q[kJ] - target) <= 1e-9) e.arrived_s = t;
   }
+  if (e.ahead > 1e-9)
+    fail("joint 4 ahead of the plan, by " + std::to_string(e.ahead * 1e3) + " mrad " +
+         std::to_string(ahead_at) + " s in: too fast");
+  if (e.behind > kMaxBehind)
+    fail("joint 4 behind the plan, by " + std::to_string(e.behind * 1e3) + " mrad " +
+         std::to_string(behind_at) + " s in");
   return e;
 }
+// Waits for `done` or the timeout, and for the arm to be at the target, then checks
+// the run so far.
+Envelope watch(Fix& f, Clock::time_point asked, const JointVec& q0, double target,
+               std::function<bool()> done, std::chrono::milliseconds timeout) {
+  const auto end = Clock::now() + timeout;
+  while (Clock::now() < end && !done()) std::this_thread::sleep_for(1ms);
+  // `done` is the sampler's. The arm takes the last target a cycle or two later, and
+  // the trace has that exchange before the snapshot shows it.
+  const auto settled = Clock::now() + 500ms;
+  while (Clock::now() < settled && std::abs(f.q()[kJ] - target) > 1e-9)
+    std::this_thread::sleep_for(1ms);
+  return check_envelope(f.wall.samples(), asked, q0, target);
+}
+
+// A run as check_envelope sees one: joint 4 at the plan's position for trajectory
+// time `at(t)`, sampled every `every_s` of wall time for 5 s from `asked`.
+std::vector<Sample> run_of(Clock::time_point asked, double q0, double target, double every_s,
+                           const std::function<double(double)>& at) {
+  std::vector<Sample> out;
+  for (double t = 0.0; t < 5.0; t += every_s) {
+    const auto when =
+        asked + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(t));
+    out.push_back({when, q_with(plan_at(q0, target, at(t)))});
+  }
+  return out;
+}
 }  // namespace
+
+// --- The envelope check on runs made up for it: what it must pass, and what it must
+// not. 0.25 rad, so the plan takes 3.75 s. ---
+
+TEST(RecoveryEnvelope, PassesARunThatIsLateAndLosesFrames) {
+  const Clock::time_point asked = Clock::now();
+  const double q0 = -2.86, target = -2.61;
+  // 3 ms from the request to the first command, one exchange every 1.2 ms (a loop
+  // losing one frame in six, which read as 0.12 rad/s by the frame count), and
+  // nothing new for 30 ms, one second in, made up at once.
+  const Envelope e = check_envelope(run_of(asked, q0, target, 0.0012,
+                                           [](double t) {
+                                             if (t >= 1.0 && t < 1.03) return 0.997;
+                                             return t - 0.003;
+                                           }),
+                                    asked, q_with(q0), target);
+  EXPECT_TRUE(e.ok) << e.why;
+  EXPECT_NEAR(e.behind, 0.0027, 2e-4) << "33 ms of plan near 0.08 rad/s";
+  EXPECT_GE(e.arrived_s, 3.75);
+}
+
+TEST(RecoveryEnvelope, FailsARunThatIsTooFast) {
+  const Clock::time_point asked = Clock::now();
+  const double q0 = -2.86, target = -2.61;
+  // The whole move 2 % fast (a peak of 0.102 rad/s), on a perfect 1 kHz loop and
+  // starting 3 ms late. The bound this replaced allowed 5 %.
+  Envelope e =
+      check_envelope(run_of(asked, q0, target, 0.001, [](double t) { return 1.02 * (t - 0.003); }),
+                     asked, q_with(q0), target);
+  EXPECT_FALSE(e.ok);
+  EXPECT_NE(e.why.find("ahead of the plan"), std::string::npos) << e.why;
+  EXPECT_LT(e.arrived_s, 3.75 - 1e-3);
+  // 3 ms late, as it should be, until two seconds in it makes up 4 ms at once: from
+  // there a millisecond of plan (0.1 mrad) ahead.
+  e = check_envelope(
+      run_of(asked, q0, target, 0.001, [](double t) { return t < 2.0 ? t - 0.003 : t + 0.001; }),
+      asked, q_with(q0), target);
+  EXPECT_FALSE(e.ok);
+  EXPECT_NE(e.why.find("ahead of the plan"), std::string::npos) << e.why;
+  EXPECT_NEAR(e.ahead, 1e-4, 1e-5);
+}
+
+TEST(RecoveryEnvelope, FailsARunThatFallsFarBehindOrMovesAnythingElse) {
+  const Clock::time_point asked = Clock::now();
+  const double q0 = -2.86, target = -2.61;
+  // Nothing new for 400 ms at full speed: 40 mrad to make up.
+  Envelope e = check_envelope(run_of(asked, q0, target, 0.001,
+                                     [](double t) {
+                                       if (t >= 1.8 && t < 2.2) return 1.8;
+                                       return t;
+                                     }),
+                              asked, q_with(q0), target);
+  EXPECT_FALSE(e.ok);
+  EXPECT_NE(e.why.find("behind the plan"), std::string::npos) << e.why;
+
+  std::vector<Sample> run = run_of(asked, q0, target, 0.001, [](double t) { return t; });
+  run[2000].q[kJ] = run[1999].q[kJ] - 1e-6;
+  EXPECT_EQ(check_envelope(run, asked, q_with(q0), target).why, "joint 4 moved outward");
+  run = run_of(asked, q0, target, 0.001, [](double t) { return t; });
+  run[2000].q[0] += 1e-6;
+  EXPECT_EQ(check_envelope(run, asked, q_with(q0), target).why, "joint index 0 moved");
+}
 
 TEST(JointLimitsSupervisor, LargeOffsetRefusesGoalsAndStreamsNotGripper) {
   Fix f(q_with(-2.86));
@@ -246,6 +411,8 @@ TEST(JointLimitsSupervisor, RecoverMovesOnlyOffendersWithinSpeedEndsWithin) {
   f.run_rt();
   ASSERT_TRUE(f.wait_state(JointLimitsState::kOutOfLimits, 500ms));
   const JointVec q0 = f.q();
+  const double target = f.lo[kJ] + kRecoveryMargin;
+  const Clock::time_point asked = Clock::now();
   const RecoverResult rr = f.sup.recover_joint_limits();
   ASSERT_TRUE(rr.accepted) << rr.message;
   EXPECT_EQ(rr.message, "moving joint 4 back inside its limits");
@@ -253,9 +420,13 @@ TEST(JointLimitsSupervisor, RecoverMovesOnlyOffendersWithinSpeedEndsWithin) {
   // A goal is refused while the recovery runs.
   EXPECT_EQ(f.sup.on_trajectory_goal(position_goal(q0)), GoalResponse::kReject);
   const Envelope e = watch(
-      f, q0, +1.0,
+      f, asked, q0, target,
       [&] { return f.sup.joint_limits_status().state != JointLimitsState::kRecovering; }, 6000ms);
   EXPECT_TRUE(e.ok) << e.why;
+  // 0.25 rad at a peak of 0.1 rad/s takes 3.75 s, and the arm no less.
+  const double T = plan_duration(q0[kJ], target);
+  EXPECT_NEAR(T, 3.75, 1e-3);
+  EXPECT_GE(e.arrived_s, T - 1e-3);
   const JointLimitsStatus st = f.sup.joint_limits_status();
   EXPECT_EQ(st.state, JointLimitsState::kWithin) << st.message;
   EXPECT_EQ(st.recoveries_done, 1u);
@@ -381,13 +552,20 @@ TEST(JointLimitsSupervisor, ReturnToIdleOutOfLimits) {
 // --- The startup jog: first connect only, <= 0.15 rad, never while e-stopped. ---
 
 TEST(JointLimitsSupervisor, StartupJogFixesSmallOffset) {
-  Fix f(q_with(-2.76));
+  const JointVec q0 = q_with(-2.76);
+  Fix f(q0);
+  const double target = f.lo[kJ] + kRecoveryMargin;
   f.sup.start();
+  const Clock::time_point asked = Clock::now();  // no feedback, so no jog, before the loop
   f.run_rt();
-  const JointVec q0 = f.q();
-  const Envelope e =
-      watch(f, q0, +1.0, [&] { return f.sup.joint_limits_status().recoveries_done == 1; }, 4000ms);
+  const Envelope e = watch(
+      f, asked, q0, target, [&] { return f.sup.joint_limits_status().recoveries_done == 1; },
+      4000ms);
   EXPECT_TRUE(e.ok) << e.why;
+  // 0.15 rad at a peak of 0.1 rad/s takes 2.25 s.
+  const double T = plan_duration(q0[kJ], target);
+  EXPECT_NEAR(T, 2.25, 1e-3);
+  EXPECT_GE(e.arrived_s, T - 1e-3);
   const JointLimitsStatus st = f.sup.joint_limits_status();
   EXPECT_EQ(st.state, JointLimitsState::kWithin) << st.message;
   EXPECT_EQ(st.recoveries_done, 1u);
@@ -591,6 +769,7 @@ TEST_P(RecoveryEstopRace, EstopAfterTheAcceptEndsItWithoutMotion) {
   f.sup.start();
   f.run_rt();
   ASSERT_TRUE(f.wait_state(JointLimitsState::kOutOfLimits, 500ms));
+  ASSERT_TRUE(wait_calls(calls, 1, 500ms)) << "the startup check's";
   ASSERT_EQ(calls.load(), 1);
   ASSERT_TRUE(f.sup.recover_joint_limits().accepted);
   ASSERT_TRUE(f.wait_recoveries(1, 1000ms));
@@ -743,6 +922,7 @@ TEST(JointLimitsSupervisor, RecoveryAcceptedAcrossAReconnectDoesNotRunOnTheOldSn
   f.sup.start();
   f.feed();
   ASSERT_TRUE(f.wait_state(JointLimitsState::kOutOfLimits, 500ms));
+  ASSERT_TRUE(wait_calls(calls, 1, 500ms)) << "the startup check's";
   ASSERT_EQ(calls.load(), 1);
   ASSERT_TRUE(f.sup.recover_joint_limits().accepted);
   // 0.25 rad at 0.1 rad/s would take seconds: ended at once means never started.
@@ -985,7 +1165,8 @@ TEST(JointLimitsSupervisor, RecoverRefusalAfterLosingARaceIsStillTrue) {
   f.sup.start();
   f.feed();
   ASSERT_TRUE(f.wait_state(JointLimitsState::kOutOfLimits, 500ms));
-  ASSERT_EQ(calls.load(), 1);  // the startup check's
+  ASSERT_TRUE(wait_calls(calls, 1, 500ms)) << "the startup check's";
+  ASSERT_EQ(calls.load(), 1);
   const RecoverResult outer = f.sup.recover_joint_limits();
   EXPECT_TRUE(inner.accepted) << inner.message;
   EXPECT_FALSE(outer.accepted);
