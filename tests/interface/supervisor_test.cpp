@@ -21,6 +21,7 @@
 #include "kinova_lowlevel/joint_velocity_mode.h"
 #include "kinova_lowlevel/rt_executor.h"
 #include "kinova_lowlevel/sim_transport.h"
+#include "limits_checked.h"
 using namespace kinova;
 using namespace kinova::interface;
 
@@ -115,8 +116,10 @@ struct SupFix {
   // ee_wrench tests need to control exactly).
   explicit SupFix(const JointFeedback& fb) : init(fb), sim(init) {}
 
+  // Returns once the Supervisor admits work: see wait_limits_checked.
   void run_rt() {
     rt = std::thread([&] { exec.run(stop); });
+    interface::wait_limits_checked(sup);
   }
   void teardown() {
     stop = true;
@@ -149,8 +152,10 @@ struct SupFixNoGripper {
   explicit SupFixNoGripper(double q0 = 0.0, double qd0 = 0.0)
       : init(make_feedback(q0, qd0)), sim(init) {}
 
+  // Returns once the Supervisor admits work: see wait_limits_checked.
   void run_rt() {
     rt = std::thread([&] { exec.run(stop); });
+    interface::wait_limits_checked(sup);
   }
   void teardown() {
     stop = true;
@@ -2509,6 +2514,16 @@ TEST(SupervisorLink, GoalsAndStreamsRejectedWhileNotReady) {
   EXPECT_EQ(res.message, "arm not ready");
   f.sup.on_link_state(kinova::LinkState::kRunning);
   EXPECT_TRUE(f.sup.arm_ready());
+  // Ready is not enough: the new run has reported no feedback yet.
+  EXPECT_EQ(f.sup.on_trajectory_goal(g), interface::GoalResponse::kReject);
+  // No RT loop here, so its frames by hand, and more than one: the sampler may still
+  // be settling the fault's halt, which asks for feedback newer than that moment.
+  for (int i = 0; i < 100 && !f.sup.joint_limits_status().checked; ++i) {
+    JointFeedback frame;
+    f.tap.receive(frame);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_TRUE(f.sup.joint_limits_status().checked);
   EXPECT_EQ(f.sup.on_trajectory_goal(g), interface::GoalResponse::kAccept);
   f.sup.stop();
 }

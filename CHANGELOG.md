@@ -12,6 +12,36 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+### Added
+
+- Joint-limit recovery (rammp-deployments#147). The `Supervisor` checks measured q
+  against the URDF limits at every run start and every return to idle. A joint
+  more than 0.01 rad past a limit refuses goals and stream opens, naming the joint
+  (`joint 4 is 0.104 rad past its lower limit; call /recover_joint_limits`), until
+  `Supervisor::recover_joint_limits()` moves only the offending joints to 0.05 rad
+  inside at 0.1 rad/s on the ordinary trajectory path. `joint_limits_status()`
+  reports the state. At the first connect of the process, offsets up to 0.15 rad
+  are recovered without being asked (park is about 0.10 rad out), unless the
+  e-stop is engaged. `Supervisor::set_estop_probe` and `Arbiter::estopped()` carry
+  the e-stop latch to the Supervisor. Gripper setpoints, e-stop, faults and contact
+  detection are unchanged; no change to `GoalResponse` or the result codes.
+  After `start()` and after every reconnect, goals, stream opens and recoveries
+  are refused (`waiting for arm feedback; try again`) until the limits have been
+  checked on feedback from that run; `JointLimitsStatus::checked` reports it. **A
+  caller that starts the Supervisor and sends work at once must wait for
+  `checked`.** A recovery that ends short of its target (a blocked joint, a halt)
+  holds at the measured position, so nothing moves when the obstruction goes.
+- `JointPositionMode::hold_measured()`: drop the target and hold at the next
+  cycle's measured q, without leaving the mode.
+- `benchmark_joint_position`, and `SimTransport::set_position_tracking` for tests.
+
+### Changed
+
+- `JointPositionMode` no longer jumps a joint that is past its limit. The clamp
+  uses the limits widened to wherever the reference already is, so such a joint is
+  held at its measured position and can only move inward. Before, the first
+  command was the limit itself, a step of the full overshoot at full stiffness.
+
 ## [2.0.0] — 2026-11-04
 
 A major release. Seven threads of work land together: one gains contract on every

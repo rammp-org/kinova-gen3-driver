@@ -124,7 +124,8 @@ set(KINOVA_LIB_SOURCES
     src/interface/arbiter.cpp
     src/interface/streaming_session.cpp
     src/interface/gains.cpp
-    src/interface/contact.cpp)
+    src/interface/contact.cpp
+    src/interface/joint_limits.cpp)
 if(KINOVA_ENABLE_KORTEX)
     list(APPEND KINOVA_LIB_SOURCES src/kortex_transport.cpp)
 endif()
@@ -205,6 +206,19 @@ if(KINOVA_ENABLE_KORTEX)
     target_compile_definitions(benchmark_joint_impedance PRIVATE _OS_UNIX)
 else()
     target_compile_definitions(benchmark_joint_impedance PRIVATE KINOVA_NO_KORTEX)
+endif()
+
+# benchmark_joint_position runs JointPositionMode through the RtExecutor and
+# reports timing -- the instrument for changes to the position-mode clamp.
+# --past-limit starts the sim with joint 4 past its lower limit. Verified with --sim.
+add_executable(benchmark_joint_position apps/benchmark_joint_position.cpp)
+target_link_libraries(benchmark_joint_position PRIVATE kinova_lowlevel Eigen3::Eigen)
+target_include_directories(benchmark_joint_position PRIVATE include)
+if(KINOVA_ENABLE_KORTEX)
+    target_include_directories(benchmark_joint_position PRIVATE ${KORTEX_INCLUDE_DIRS})
+    target_compile_definitions(benchmark_joint_position PRIVATE _OS_UNIX)
+else()
+    target_compile_definitions(benchmark_joint_position PRIVATE KINOVA_NO_KORTEX)
 endif()
 
 # benchmark_cartesian_impedance runs CartesianImpedanceMode through the
@@ -403,6 +417,8 @@ add_executable(unit_tests
     tests/interface/trajectory_executor_test.cpp
     tests/interface/execution_integration_test.cpp
     tests/interface/supervisor_test.cpp
+    tests/interface/joint_limits_test.cpp
+    tests/interface/joint_limits_supervisor_test.cpp
     tests/interface/arbiter_test.cpp
     tests/interface/streaming_session_test.cpp
     tests/interface/gains_test.cpp

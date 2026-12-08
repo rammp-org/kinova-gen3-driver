@@ -664,3 +664,206 @@ TEST(JointPosition, SpeedScaleShrinksTheRateCap) {
   for (int i = 0; i < kNumJoints; ++i) EXPECT_NEAR(c.position[i], (0.2 + 0.6) * 0.5 * 0.001, 1e-12);
   EXPECT_DOUBLE_EQ(m.params().max_ref_speed[0], 0.5) << "the configured cap is not rewritten";
 }
+
+// --- A joint already past its limit (the arm parks with joint 4 ~0.1 rad out). ---
+// The command must never step to the limit: it holds where the joint is, may move
+// inward, never outward. Joint index 3 is bounded in both test URDFs.
+
+namespace {
+struct PastLimit {
+  Dynamics dyn{URDF_PATH};
+  JointVec lo, hi;
+  PastLimit() { dyn.joint_limits(lo, hi); }
+};
+}  // namespace
+
+TEST(JointPosition, PastLimitAtEntryFirstCommandIsMeasured) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  JointFeedback fb;
+  fb.q = q0;
+  m.on_enter(fb);
+  JointCommand cmd;
+  m.compute(fb, 0.001, cmd);
+  EXPECT_DOUBLE_EQ(cmd.position[3], q0[3]) << "first command stepped toward the limit";
+  for (int k = 0; k < 100; ++k) m.compute(fb, 0.001, cmd);
+  EXPECT_DOUBLE_EQ(cmd.position[3], q0[3]);
+}
+
+TEST(JointPosition, PastLimitNeverMovesOutward) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  JointFeedback fb;
+  fb.q = q0;  // held: the arm does not follow
+  m.on_enter(fb);
+  JointVec target = q0;
+  target[3] = f.lo[3] - 0.34;
+  m.set_target(target);
+  JointCommand cmd;
+  for (int k = 0; k < 500; ++k) {
+    m.compute(fb, 0.001, cmd);
+    ASSERT_GE(cmd.position[3], q0[3]) << "moved outward at cycle " << k;
+  }
+}
+
+TEST(JointPosition, PastLimitFollowsTargetStillOutside) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  PerfectServo servo(m, q0);
+  JointVec target = q0;
+  target[3] = f.lo[3] - 0.04;  // a recovery sample, still outside the limit
+  m.set_target(target);
+  const double max_step = m.params().max_ref_speed[3] * 0.001;
+  double prev = q0[3];
+  for (int k = 0; k < 1000; ++k) {
+    servo.step();
+    ASSERT_LE(std::abs(servo.cmd.position[3] - prev), max_step + 1e-12) << "stepped at " << k;
+    prev = servo.cmd.position[3];
+  }
+  EXPECT_NEAR(servo.cmd.position[3], target[3], 1e-9) << "clamped to the limit instead";
+}
+
+TEST(JointPosition, PastLimitOnceInsideStaysInside) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.lo[3] - 0.10;
+  PerfectServo servo(m, q0);
+  JointVec target = q0;
+  target[3] = f.lo[3] + 0.5;
+  m.set_target(target);
+  int k = 0;
+  do servo.step();
+  while (servo.cmd.position[3] <= f.lo[3] + 0.01 && ++k < 10000);
+  ASSERT_GT(servo.cmd.position[3], f.lo[3]);
+  target[3] = f.lo[3] - 0.30;
+  m.set_target(target);
+  for (int n = 0; n < 2000; ++n) {
+    servo.step();
+    ASSERT_GE(servo.cmd.position[3], f.lo[3] - 1e-12) << "went back out at cycle " << n;
+  }
+  EXPECT_NEAR(servo.cmd.position[3], f.lo[3], 1e-9);
+}
+
+TEST(JointPosition, PastUpperLimitMirror) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointVec q0 = JointVec::Zero();
+  q0[3] = f.hi[3] + 0.10;
+  PerfectServo servo(m, q0);
+  JointVec target = q0;
+  target[3] = f.hi[3] + 0.34;
+  m.set_target(target);
+  for (int k = 0; k < 200; ++k) {
+    servo.step();
+    ASSERT_LE(servo.cmd.position[3], q0[3]);
+  }
+  target[3] = f.hi[3] + 0.04;
+  m.set_target(target);
+  for (int k = 0; k < 1000; ++k) servo.step();
+  EXPECT_NEAR(servo.cmd.position[3], target[3], 1e-9);
+}
+
+// --- hold_measured(): hold where the arm IS, also when that is further out than the
+// reference has already moved. Joint index 3 starts 0.20 rad past its lower limit and
+// is blocked there, so the feedback never moves while the reference walks inward. ---
+
+TEST(JointPosition, TargetAtMeasuredCannotPullTheReferenceBackOut) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointFeedback fb;
+  fb.q[3] = f.lo[3] - 0.20;
+  m.on_enter(fb);
+  JointVec target = fb.q;
+  target[3] = f.lo[3] + 0.05;
+  m.set_target(target);
+  JointCommand cmd;
+  for (int k = 0; k < 300; ++k) m.compute(fb, 0.001, cmd);  // 0.15 rad at 0.5 rad/s
+  ASSERT_NEAR(cmd.position[3], fb.q[3] + 0.15, 1e-9);
+  m.set_target(fb.q);
+  for (int k = 0; k < 1000; ++k) m.compute(fb, 0.001, cmd);
+  EXPECT_NEAR(cmd.position[3], fb.q[3] + 0.15, 1e-9) << "which is why hold_measured exists";
+}
+
+TEST(JointPosition, HoldMeasuredReanchorsABlockedJointPastItsLimit) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointFeedback fb;
+  fb.q[3] = f.lo[3] - 0.20;
+  m.on_enter(fb);
+  JointVec target = fb.q;
+  target[3] = f.lo[3] + 0.05;
+  m.set_target(target);
+  JointCommand cmd;
+  for (int k = 0; k < 300; ++k) m.compute(fb, 0.001, cmd);
+  ASSERT_NEAR(cmd.position[3], fb.q[3] + 0.15, 1e-9);
+  m.hold_measured();
+  m.compute(fb, 0.001, cmd);
+  EXPECT_DOUBLE_EQ(cmd.position[3], fb.q[3]) << "the very next command is where the arm is";
+  for (int k = 0; k < 1000; ++k) m.compute(fb, 0.001, cmd);
+  for (int i = 0; i < kNumJoints; ++i) EXPECT_DOUBLE_EQ(cmd.position[i], fb.q[i]);
+}
+
+// One request is one re-anchor: the hold does not follow the arm afterwards, and a
+// later target is followed from it as from any hold.
+TEST(JointPosition, HoldMeasuredAnchorsOnceThenHoldsThere) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  JointFeedback fb;
+  m.on_enter(fb);
+  m.set_target(JointVec::Constant(0.3));
+  JointCommand cmd;
+  for (int k = 0; k < 100; ++k) m.compute(fb, 0.001, cmd);
+  fb.q = JointVec::Constant(0.02);
+  m.hold_measured();
+  m.compute(fb, 0.001, cmd);
+  for (int i = 0; i < kNumJoints; ++i) EXPECT_DOUBLE_EQ(cmd.position[i], 0.02);
+  fb.q = JointVec::Constant(0.03);  // pushed: the hold stays where it was taken
+  for (int k = 0; k < 100; ++k) m.compute(fb, 0.001, cmd);
+  for (int i = 0; i < kNumJoints; ++i) EXPECT_DOUBLE_EQ(cmd.position[i], 0.02);
+  m.set_target(JointVec::Constant(0.1));
+  m.compute(fb, 0.001, cmd);
+  for (int i = 0; i < kNumJoints; ++i) EXPECT_NEAR(cmd.position[i], 0.02 + 0.5 * 0.001, 1e-12);
+}
+
+// A request made before the mode is entered is not replayed a cycle after entry.
+TEST(JointPosition, HoldMeasuredBeforeEntryIsNotReplayed) {
+  PastLimit f;
+  JointPositionMode m(f.dyn);
+  m.hold_measured();
+  JointFeedback fb;
+  fb.q = JointVec::Constant(0.1);
+  m.on_enter(fb);
+  fb.q = JointVec::Constant(0.11);
+  JointCommand cmd;
+  m.compute(fb, 0.001, cmd);
+  for (int i = 0; i < kNumJoints; ++i) EXPECT_DOUBLE_EQ(cmd.position[i], 0.1);
+}
+
+// hold_measured() is a command like any other: with the watchdog armed it restarts
+// the staleness clock. Without that a stale mode would go on following the arm (its
+// freeze re-reads measured q every cycle) instead of holding where it was told to.
+TEST(JointPosition, HoldMeasuredIsACommandForTheWatchdog) {
+  PastLimit f;
+  JointPositionParams p;
+  p.cmd_timeout_s = 0.05;
+  JointPositionMode m(f.dyn, p);
+  JointFeedback fb;
+  m.on_enter(fb);
+  m.set_target(JointVec::Constant(0.3));
+  JointCommand cmd;
+  for (int k = 0; k < 100; ++k) m.compute(fb, 0.001, cmd);  // 100 ms: stale, frozen
+  fb.q = JointVec::Constant(0.02);
+  m.hold_measured();
+  m.compute(fb, 0.001, cmd);
+  for (int i = 0; i < kNumJoints; ++i) EXPECT_DOUBLE_EQ(cmd.position[i], 0.02);
+  fb.q = JointVec::Constant(0.03);  // pushed: a hold stays, a stale freeze would follow
+  for (int k = 0; k < 20; ++k) m.compute(fb, 0.001, cmd);
+  for (int i = 0; i < kNumJoints; ++i) EXPECT_DOUBLE_EQ(cmd.position[i], 0.02);
+}

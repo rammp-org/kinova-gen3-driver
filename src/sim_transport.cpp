@@ -120,6 +120,7 @@ void SimTransport::report_wrapped(JointFeedback& fb) {
 // tau at the last commanded torque (the initial feedback's until a kTorque
 // command, such as RtExecutor's zero-torque seed, replaces it).
 void SimTransport::step_torque(const JointCommand& cmd) {
+  if (position_tracking_ && cmd.mode == ActuatorMode::kPosition) state_.q = cmd.position;
   if (cmd.mode == ActuatorMode::kTorque) {
     state_.tau = cmd.torque;
   } else if (gravity_) {
