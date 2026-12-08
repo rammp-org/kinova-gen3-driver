@@ -96,6 +96,14 @@ class JointPositionMode : public ControlMode, public JointTargetSink, public Pos
   void set_target(const Pose& x_d) noexcept override;
   using JointTargetSink::set_target;  // keep the JointVec convenience visible
   void set_params(const JointPositionParams& p) noexcept;
+  // Hold where the arm IS: drop the target and, on the next cycle, re-anchor the
+  // reference at that cycle's own measured q -- what on_enter does, without
+  // leaving the mode. set_target(measured q) is not the same thing for a joint
+  // past a limit: the limit clamp only lets a reference move inward, so once the
+  // reference has moved in ahead of a blocked joint, a target back at the
+  // measured position is clamped to where the reference is, and the joint goes
+  // there the moment it is freed. Non-RT, the same one thread as the setters.
+  void hold_measured() noexcept;
 
   // Set when IK has failed to converge for longer than ik_fault_s. Published for
   // the sampler thread: the mode cannot end a streaming session (modes know
@@ -163,6 +171,9 @@ class JointPositionMode : public ControlMode, public JointTargetSink, public Pos
   Pose pose_target_[2];
   std::atomic<int> pose_active_{0};
   std::atomic<TargetSource> source_{TargetSource::kEntry};
+  // hold_measured() requests. compute() re-anchors when the count has moved.
+  std::atomic<uint32_t> hold_seq_{0};
+  uint32_t hold_seen_ = 0;  // RT-owned
 
   // Staleness detection for the streamed target. The RESPONSE -- freezing the
   // reference at measured q -- is this mode's contract and lives in compute().

@@ -73,6 +73,15 @@ void JointPositionMode::set_target(const Pose& x_d) noexcept {
   wd_.bump();  // must be LAST: its release publishes everything above it
 }
 
+// The count moves BEFORE the source: a cycle that lands between the two stores
+// follows the old target once more and re-anchors on the next. The other order
+// would have that cycle hold at the previous entry posture.
+void JointPositionMode::hold_measured() noexcept {
+  hold_seq_.fetch_add(1, std::memory_order_release);
+  source_.store(TargetSource::kEntry, std::memory_order_release);
+  wd_.bump();  // must be LAST: its release publishes everything above it
+}
+
 // s >= 0 arms with s; s < 0 restores this mode's own configured default.
 void JointPositionMode::set_command_timeout(double s) noexcept {
   wd_.arm(s >= 0.0 ? s : params().cmd_timeout_s);
@@ -85,6 +94,7 @@ void JointPositionMode::on_enter(const JointFeedback& fb) {
   // the arm toward a configuration someone asked for minutes ago.
   source_.store(TargetSource::kEntry, std::memory_order_release);
   last_source_ = TargetSource::kEntry;
+  hold_seen_ = hold_seq_.load(std::memory_order_acquire);  // entry already holds at fb.q
   ik_q_ = fb.q;  // the persistent IK seed restarts from where the arm is
   ik_bad_s_ = 0.0;
   ik_faulted_.store(false, std::memory_order_release);
@@ -175,6 +185,14 @@ void JointPositionMode::compute(const JointFeedback& fb, double dt_s, JointComma
       }
       case TargetSource::kEntry:
       default:
+        // hold_measured() since the last such cycle: the hold moves to where the
+        // arm is now. The reference goes with it, outward too if that is where
+        // the arm is -- the widened bounds below then keep it there.
+        if (const uint32_t h = hold_seq_.load(std::memory_order_acquire); h != hold_seen_) {
+          hold_seen_ = h;
+          entry_q_ = fb.q;
+          q_ref_ = fb.q;
+        }
         target = entry_q_;
         last_ik_ = IkResult{};
         last_source_ = TargetSource::kEntry;
