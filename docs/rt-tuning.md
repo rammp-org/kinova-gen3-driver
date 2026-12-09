@@ -173,7 +173,7 @@ receive and session keepalive threads stay normal. `connect()` prints the outcom
 to stderr. Confirm with:
 
 ```sh
-ps -eLo tid,cls,rtprio,psr,comm | grep FF   # the RT loop and the UDP receive thread, both on core 11
+ps -eLo tid,cls,rtprio,psr,comm | grep FF   # RT loop and UDP receive on core 11; sampler (rtprio 5) elsewhere
 ```
 
 The `Supervisor`'s sampler thread is the third thread that needs a priority. It
@@ -182,9 +182,21 @@ hands the active mode one target per millisecond. It runs on the shared cores.
 As a normal thread it competes with everything else on the host, and each tick
 it loses is a target held too long: the mode's rate limiter brakes the arm and
 then lets it catch up, which shows as rough motion. `Supervisor::start()` raises
-it to `SCHED_FIFO` `SupervisorConfig::sampler_priority` (default 5) and leaves
-it unpinned. It prints the outcome to stderr. The same `ps` line shows it at
-`rtprio` 5 on a core other than 11.
+it to `SCHED_FIFO` `SupervisorConfig::sampler_priority` (default 5) and prints
+the outcome to stderr. The same `ps` line shows it at `rtprio` 5 on a core
+other than 11. Three things keep that priority contained:
+
+- **Off the RT core.** The RT loop's core (`RtConfig::cpu`) is taken out of the
+  sampler's affinity whatever mask it inherited, so it never queues behind the
+  RT loop even without `isolcpus` or under `taskset`. If that core is the only
+  one it may use, the sampler stays a normal thread and stderr says why.
+- **No inherited FIFO.** The sampler runs backend callbacks (action feedback,
+  goal results). It is raised with `SCHED_RESET_ON_FORK`, so any thread created
+  from inside one starts as a normal thread.
+- **No priority inversion.** Every `Supervisor` lock the sampler shares with the
+  pump and the backend threads is a `PiMutex`: a normal thread preempted while
+  holding one runs at the sampler's priority until it lets go. Locks inside
+  the backend (ROS, DDS) are outside the driver and keep their own behaviour.
 
 Measured on a Jetson AGX Orin at 57–67% CPU, through microwave open and close
 motions on the real arm:

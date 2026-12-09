@@ -88,3 +88,66 @@ TEST(RtSystem, RaiseThreadSetsFifoThenPins) {
     EXPECT_TRUE(CPU_EQUAL(&before, &after));
   }
 }
+
+// The RT core leaves the affinity before the priority is tried, so this holds with or without
+// RT privilege: every other allowed core stays, the RT core goes.
+TEST(RtSystem, RaiseSharedThreadTakesTheRtCoreOut) {
+  IdleThread idle;
+  const pthread_t h = idle.t.native_handle();
+  const cpu_set_t before = affinity(h);
+  if (CPU_COUNT(&before) < 2) GTEST_SKIP() << "needs a second CPU to move to";
+  const int rt_cpu = first_cpu(before);
+  const std::string err = raise_shared_thread(h, 1, rt_cpu);
+  cpu_set_t expected = before;
+  CPU_CLR(rt_cpu, &expected);
+  const cpu_set_t after = affinity(h);
+  EXPECT_TRUE(CPU_EQUAL(&expected, &after));
+  int policy = -1;
+  sched_param p{};
+  ASSERT_EQ(pthread_getschedparam(h, &policy, &p), 0);
+  if (err.empty()) {
+    EXPECT_EQ(policy & ~SCHED_RESET_ON_FORK, SCHED_FIFO);
+    EXPECT_EQ(p.sched_priority, 1);
+  } else {
+    EXPECT_NE(err.find("SCHED_FIFO failed"), std::string::npos) << err;
+    EXPECT_NE(policy & ~SCHED_RESET_ON_FORK, SCHED_FIFO);
+  }
+}
+
+// Raising a thread whose only core is the RT loop's would put a FIFO thread behind the RT loop
+// on its own core; refuse and leave the thread exactly as it was.
+TEST(RtSystem, RaiseSharedThreadRefusesAThreadPinnedToTheRtCore) {
+  IdleThread idle;
+  const pthread_t h = idle.t.native_handle();
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  const int rt_cpu = first_cpu(affinity(h));
+  CPU_SET(rt_cpu, &one);
+  ASSERT_EQ(pthread_setaffinity_np(h, sizeof(one), &one), 0);
+  const std::string err = raise_shared_thread(h, 1, rt_cpu);
+  EXPECT_NE(err.find("only allowed CPU"), std::string::npos) << err;
+  const cpu_set_t after = affinity(h);
+  EXPECT_TRUE(CPU_EQUAL(&one, &after));
+  int policy = -1;
+  sched_param p{};
+  ASSERT_EQ(pthread_getschedparam(h, &policy, &p), 0);
+  EXPECT_EQ(policy, SCHED_OTHER);
+}
+
+// A thread the raised one starts (a backend callback spawning a worker) must not inherit FIFO.
+// Read from inside each thread with sched_getscheduler(0): glibc's pthread_getschedparam can
+// report a policy it copied from the parent at creation rather than the kernel's.
+TEST(RtSystem, RaiseSharedThreadsChildrenStartNormal) {
+  int raised = -1, child = -1;
+  std::string err;
+  std::thread t([&] {
+    err = raise_shared_thread(pthread_self(), 1, -1);
+    raised = sched_getscheduler(0);
+    std::thread c([&] { child = sched_getscheduler(0); });
+    c.join();
+  });
+  t.join();
+  if (!err.empty()) GTEST_SKIP() << "no RT privilege: " << err;
+  EXPECT_EQ(raised & ~SCHED_RESET_ON_FORK, SCHED_FIFO);
+  EXPECT_EQ(child, SCHED_OTHER);
+}

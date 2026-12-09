@@ -60,6 +60,11 @@ Supervisor::Supervisor(const SupervisorDeps& d)
       contact_(d.contact),
       contact_profiles_(d.contact_profiles),
       cfg_(d.cfg) {
+  // Negated so NaN fails too.
+  if (!(cfg_.sampler_hz > 0.0 && cfg_.sampler_hz <= kMaxSamplerHz))
+    throw std::invalid_argument("SupervisorConfig::sampler_hz must be in (0, " +
+                                std::to_string(kMaxSamplerHz) + "], got " +
+                                std::to_string(cfg_.sampler_hz));
   if (contact_) {
     const ThresholdCheck c = validate_profiles(contact_profiles_);
     if (!c.ok) throw std::invalid_argument("SupervisorDeps::contact_profiles: " + c.message);
@@ -102,8 +107,8 @@ void Supervisor::start() {
   if (cfg_.sampler_priority > 0) {
     // Raised from here, not from inside the thread, so pump_ below is spawned
     // by a normal thread and does not inherit the policy.
-    const std::string err =
-        kinova::raise_thread(sampler_.native_handle(), cfg_.sampler_priority, -1);
+    const std::string err = kinova::raise_shared_thread(
+        sampler_.native_handle(), cfg_.sampler_priority, exec_.config().rt.cpu);
     if (err.empty()) {
       std::fprintf(stderr, "Supervisor: sampler thread SCHED_FIFO %d\n", cfg_.sampler_priority);
     } else {
@@ -145,7 +150,7 @@ void Supervisor::pump_loop() {
       s.stamp_s = secs_since(t0);
       {
         // Shared with the sampler's twist resolution; see dyn_mtx_ in the header.
-        std::lock_guard<std::mutex> dl(dyn_mtx_);
+        std::lock_guard<PiMutex> dl(dyn_mtx_);
         s.ee_pose = pump_dyn_.fk(fb.q);
         pump_dyn_.jacobian(fb.q, pump_J_);
         // Under dyn_mtx_ like fk/jacobian: the sampler shares pump_dyn_ (and
@@ -226,7 +231,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
     bool halt = false;
     HaltReason hr = HaltReason::kOwnershipRevoked;
     {
-      std::lock_guard<std::mutex> l(q_mtx_);
+      std::lock_guard<PiMutex> l(q_mtx_);
       if (halt_pending_) {
         halt = true;
         hr = halt_reason_;
@@ -304,7 +309,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       const bool ok = snap_.load(fb);
       have_q_meas = have_q_meas || ok;
       q_meas = sampled_q(ok, fb.q, q_meas);  // the leash needs MEASURED q, never a phantom zero
-      std::lock_guard<std::mutex> l(stream_mtx_);
+      std::lock_guard<PiMutex> l(stream_mtx_);
       // Re-checked under the lock: a close that landed since the test above has
       // already latched the hold, and one more target would overwrite it. The
       // KIND and MODE are re-read too: a close-plus-reopen that both landed in
@@ -320,7 +325,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         JointVec qd = JointVec::Zero();
         if (session_.kind() == SetpointKind::kEeTwist) {
           {
-            std::lock_guard<std::mutex> dl(dyn_mtx_);  // stream_mtx_ -> dyn_mtx_, never reversed
+            std::lock_guard<PiMutex> dl(dyn_mtx_);  // stream_mtx_ -> dyn_mtx_, never reversed
             pump_dyn_.jacobian(q_meas, sampler_J_);
           }
           stream_dls_.solve(sampler_J_, q_meas, stream_twist_cmd_, stream_dls_params_, continuous_,
@@ -367,7 +372,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
       uint64_t gen = 0;
       uint32_t after = 0;
       {
-        std::lock_guard<std::mutex> l(limits_mtx_);
+        std::lock_guard<PiMutex> l(limits_mtx_);
         gen = run_gen_;
         after = limits_check_after_;
       }
@@ -380,7 +385,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
     for (;;) {
       Inbound in;
       {
-        std::lock_guard<std::mutex> l(q_mtx_);
+        std::lock_guard<PiMutex> l(q_mtx_);
         if (inbox_.empty()) break;
         in = inbox_.front();
         inbox_.pop_front();
@@ -544,7 +549,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
         bool halted = false;
         HaltReason why = HaltReason::kOwnershipRevoked;
         {
-          std::lock_guard<std::mutex> l(q_mtx_);
+          std::lock_guard<PiMutex> l(q_mtx_);
           halted = halt_pending_;
           why = halt_reason_;
         }
@@ -625,7 +630,7 @@ void Supervisor::sampler_loop() {  // fleshed out in Tasks 6-9
           // Hold where the arm is instead. A read that failed counts as not there.
           bool arrived = false;
           if (st.error_code == ExecStatus::kOk) {
-            std::lock_guard<std::mutex> l(limits_mtx_);
+            std::lock_guard<PiMutex> l(limits_mtx_);
             arrived = recovery_arrived(ok, q_meas, recovery_target_, q_lower_, q_upper_);
           }
           if (!arrived) pos_.hold_measured();
@@ -684,7 +689,7 @@ GoalResponse Supervisor::on_trajectory_goal(const TrajectoryGoal& g) {
   return GoalResponse::kAccept;
 }
 void Supervisor::on_trajectory_accepted(const GoalId& id, const TrajectoryGoal& g) {
-  std::lock_guard<std::mutex> l(q_mtx_);
+  std::lock_guard<PiMutex> l(q_mtx_);
   // The goal and accepted callbacks are separate, and the link can drop between
   // them. on_link_state stores ready_ = false before on_halt takes q_mtx_, so
   // either this push lands first and on_halt marks it halted, or this sees the
@@ -699,7 +704,7 @@ void Supervisor::on_trajectory_accepted(const GoalId& id, const TrajectoryGoal& 
     inbox_.push_back({id, g, false});
 }
 CancelResponse Supervisor::on_trajectory_cancel(const CancelRequest& c) {
-  std::lock_guard<std::mutex> l(q_mtx_);
+  std::lock_guard<PiMutex> l(q_mtx_);
   inbox_.push_back({c.id, {}, true});
   return CancelResponse::kAccept;
 }
@@ -742,10 +747,10 @@ void Supervisor::on_halt(HaltReason r) {
   if (grip_) {
     // Under stream_mtx_, as on_gripper_setpoint's set_target is: a setpoint
     // racing the halt then lands either before the release or not at all.
-    std::lock_guard<std::mutex> gl(stream_mtx_);
+    std::lock_guard<PiMutex> gl(stream_mtx_);
     grip_->release();
   }
-  std::lock_guard<std::mutex> l(q_mtx_);
+  std::lock_guard<PiMutex> l(q_mtx_);
   // A halt must never sit behind queued trajectories, but they were ACCEPTed:
   // settle them (the sampler, after the halt) rather than drop them, or their
   // clients wait for a result forever. Queued cancels have nothing left to do.
@@ -806,7 +811,7 @@ kinova::PoseTargetSink* Supervisor::pose_sink_for(ControlModeKind k) {
   return nullptr;
 }
 void Supervisor::apply_impedance_gains(const ImpedanceGains& s) {
-  std::lock_guard<std::mutex> l(gains_mtx_);
+  std::lock_guard<PiMutex> l(gains_mtx_);
   imp_.set_gains(resolve_gains(s, session_default_params_));
 }
 // Sets the SESSION DEFAULT -- what kSessionDefault resolves to from now on. It
@@ -822,7 +827,7 @@ GainsResult Supervisor::on_set_gains(const GainsRequest& r) {
     const GainsCheck c = validate_custom(r.spec.custom);
     if (!c.ok) return {false, c.message};
   }
-  std::lock_guard<std::mutex> l(gains_mtx_);
+  std::lock_guard<PiMutex> l(gains_mtx_);
   session_default_params_ = resolve_gains(r.spec, session_default_params_);
   return {true, ""};
 }
@@ -845,7 +850,7 @@ SpeedResult Supervisor::set_speed_override(double s) {
 }
 ContactThresholdsResult Supervisor::on_set_contact_thresholds(const ContactThresholdsRequest& r) {
   if (!contact_) return {false, "contact detection not available"};
-  std::lock_guard<std::mutex> l(contact_mtx_);
+  std::lock_guard<PiMutex> l(contact_mtx_);
   JointVec theta;
   const ThresholdCheck c = resolve_contact(r, contact_profiles_, theta);
   if (!c.ok) return {false, c.message, contact_profile_, contact_theta_};
@@ -860,7 +865,7 @@ ContactState Supervisor::on_query_contact() {
   s.enabled = true;
   ContactStatus st;
   const bool whole = contact_->status(st);
-  std::lock_guard<std::mutex> l(contact_mtx_);
+  std::lock_guard<PiMutex> l(contact_mtx_);
   s.profile = contact_profile_;
   // A torn read holds a mix of two cycles: report the last whole one.
   if (whole) contact_status_ = st;
@@ -877,7 +882,7 @@ ContactState Supervisor::on_query_contact() {
 // Otherwise it is a no-op repeat.
 bool Supervisor::clear_contact() {
   if (!contact_) return false;
-  std::lock_guard<std::mutex> l(contact_mtx_);
+  std::lock_guard<PiMutex> l(contact_mtx_);
   if (!contact_->latched()) return false;
   on_halt(HaltReason::kContact);
   active_mode_kind_.store(ControlModeKind::kPosition);
@@ -904,7 +909,7 @@ void Supervisor::on_gripper_setpoint(const GripperSetpoint& s) {
   // multi-threaded ROS2 executor could call in from two callback threads at once.
   // stream_mtx_ is reused rather than adding a second lock. on_halt releases the
   // gripper under it too, so this never nests with another lock.
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   // While the arm is down, a setpoint would re-arm stamping that the halt
   // released, and the gripper would move on its own at recovery. Dropped. Checked
   // under the lock: on_link_state clears ready_ before on_halt's release. The
@@ -999,7 +1004,7 @@ StreamOpenResult Supervisor::on_stream_open(const StreamOpenRequest& r) {
   // (expiry closes the session, the client immediately re-opens) an in-flight close
   // would otherwise land its set_command_timeout(-1.0) on the FRESHLY opened
   // session, silently downgrading its watchdog to the mode default.
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   // The link may have dropped during the settle sleep. Its halt found no stream to
   // close and lined position up for the next run, which the switch above may have
   // overridden. Refuse, and line position up again. Checked under the lock: a drop
@@ -1077,7 +1082,7 @@ void Supervisor::close_stream(StreamCloseCause cause) {
   // otherwise a close that had already marked the session shut could still be
   // running its disarm when on_stream_open re-armed the watchdog, and would then
   // overwrite it. Also keeps in-flight setpoints out of the hold latch.
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   if (!stream_open_.exchange(false)) return;  // marked FIRST: setpoints are refused from here
   close_cause_.store(cause);
   session_.close();
@@ -1130,7 +1135,7 @@ void Supervisor::close_stream(StreamCloseCause cause) {
 // (backend) thread. Sound because sessions and trajectory goals are mutually
 // exclusive, so the sampler writes no targets while a session is open.
 void Supervisor::on_setpoint_joint_position(const JointSetpoint& s) {
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   if (!session_.admit(SetpointKind::kJointPosition, secs_since(t0_))) return;
   // sink_for() is the ONE map from mode kind to joint sink -- the same one the halt
   // and close paths use. The old binary "impedance or else" was correct only because
@@ -1141,7 +1146,7 @@ void Supervisor::on_setpoint_joint_position(const JointSetpoint& s) {
   if (kinova::JointTargetSink* sink = sink_for(session_.control_mode())) sink->set_target(s.values);
 }
 void Supervisor::on_setpoint_pose(const PoseSetpoint& s) {
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   if (!session_.admit(SetpointKind::kEePose, secs_since(t0_))) return;
   // nullptr means the running mode has no pose sink, so the setpoint is dropped
   // rather than written into a mode the executor is not running.
@@ -1149,7 +1154,7 @@ void Supervisor::on_setpoint_pose(const PoseSetpoint& s) {
     sink->set_target(s.pose);
 }
 void Supervisor::on_setpoint_joint_torque(const JointSetpoint& s) {
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   if (!session_.admit(SetpointKind::kJointTorque, secs_since(t0_))) return;
   tau_.set_torque(s.values);
 }
@@ -1159,7 +1164,7 @@ void Supervisor::on_setpoint_joint_torque(const JointSetpoint& s) {
 // while such a session is open (it integrates at its own fixed rate; writing
 // here too would put two writers on one single-writer double buffer).
 void Supervisor::on_setpoint_joint_velocity(const JointSetpoint& s) {
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   if (!session_.admit(SetpointKind::kJointVelocity, secs_since(t0_))) return;
   if (session_.control_mode() == ControlModeKind::kVelocity)
     vel_.set_velocity_target(s.values);
@@ -1167,7 +1172,7 @@ void Supervisor::on_setpoint_joint_velocity(const JointSetpoint& s) {
     stream_qd_cmd_ = s.values;
 }
 void Supervisor::on_setpoint_twist(const TwistSetpoint& s) {
-  std::lock_guard<std::mutex> l(stream_mtx_);
+  std::lock_guard<PiMutex> l(stream_mtx_);
   if (!session_.admit(SetpointKind::kEeTwist, secs_since(t0_))) return;
   if (session_.control_mode() == ControlModeKind::kVelocity)
     vel_.set_twist_target(s.twist);
@@ -1187,14 +1192,14 @@ void Supervisor::settle_goal(const GoalId& id, bool recovery, const TrajectoryRe
 // Under limits_mtx_, so the version and the generation move together and the
 // sampler reads a pair that belongs to one request.
 void Supervisor::arm_limits_check(bool run_start) {
-  std::lock_guard<std::mutex> l(limits_mtx_);
+  std::lock_guard<PiMutex> l(limits_mtx_);
   limits_check_after_ = snap_.version();
   if (run_start) ++run_gen_;
   limits_check_pending_.store(true);
 }
 
 bool Supervisor::limits_checked() {
-  std::lock_guard<std::mutex> l(limits_mtx_);
+  std::lock_guard<PiMutex> l(limits_mtx_);
   return checked_gen_ == run_gen_;
 }
 
@@ -1208,7 +1213,7 @@ void Supervisor::set_limits_locked(const JointVec& overshoot) {
 bool Supervisor::check_limits(const JointVec& q, uint64_t gen) {
   const JointVec o = limit_overshoot(q, q_lower_, q_upper_);
   {
-    std::lock_guard<std::mutex> l(limits_mtx_);
+    std::lock_guard<PiMutex> l(limits_mtx_);
     // A run start landed after this check was picked up: q may be the run before's.
     // It armed its own check.
     if (gen != run_gen_) return false;
@@ -1238,7 +1243,7 @@ bool Supervisor::build_recovery(Inbound& in, JointVec& q_meas) {
   q_meas = fb.q;
   // What is reported while it runs is the motion that was built, not the one the
   // accept expected.
-  std::lock_guard<std::mutex> l(limits_mtx_);
+  std::lock_guard<PiMutex> l(limits_mtx_);
   const JointVec o = limit_overshoot(fb.q, q_lower_, q_upper_);
   recovery_target_ = recovery_target(fb.q, q_lower_, q_upper_);
   for (int i = 0; i < kinova::kNumJoints; ++i) recovery_moving_[i] = joint_out(o, i);
@@ -1247,7 +1252,7 @@ bool Supervisor::build_recovery(Inbound& in, JointVec& q_meas) {
 
 bool Supervisor::queue_recovery(const JointVec& q, bool startup) {
   {
-    std::lock_guard<std::mutex> l(limits_mtx_);
+    std::lock_guard<PiMutex> l(limits_mtx_);
     if (limits_.state != JointLimitsState::kOutOfLimits) return false;
     const JointVec o = limit_overshoot(q, q_lower_, q_upper_);
     recovery_target_ = recovery_target(q, q_lower_, q_upper_);
@@ -1257,7 +1262,7 @@ bool Supervisor::queue_recovery(const JointVec& q, bool startup) {
   Inbound in;
   in.recovery = true;
   in.startup = startup;
-  std::lock_guard<std::mutex> l(q_mtx_);
+  std::lock_guard<PiMutex> l(q_mtx_);
   inbox_.push_back(in);
   return true;
 }
@@ -1265,7 +1270,7 @@ bool Supervisor::queue_recovery(const JointVec& q, bool startup) {
 void Supervisor::finish_recovery() {
   JointFeedback fb;
   const bool ok = snap_.load(fb);
-  std::lock_guard<std::mutex> l(limits_mtx_);
+  std::lock_guard<PiMutex> l(limits_mtx_);
   // A torn read keeps the overshoot from the last check: never a phantom zero posture.
   set_limits_locked(ok ? limit_overshoot(fb.q, q_lower_, q_upper_) : limits_.overshoot);
   ++limits_.recoveries_done;
@@ -1290,7 +1295,7 @@ JointLimitsStatus Supervisor::joint_limits_status() {
   JointFeedback fb;
   bool ok = false;
   for (int tries = 0; tries < 3 && !ok; ++tries) ok = snap_.load(fb);
-  std::lock_guard<std::mutex> l(limits_mtx_);
+  std::lock_guard<PiMutex> l(limits_mtx_);
   JointLimitsStatus s = limits_;
   s.checked = ready_.load() && checked_gen_ == run_gen_;
   if (s.state == JointLimitsState::kRecovering) {
@@ -1318,7 +1323,7 @@ const char* Supervisor::recover_refusal_locked() const {
 
 RecoverResult Supervisor::recover_joint_limits() {
   {
-    std::lock_guard<std::mutex> l(limits_mtx_);
+    std::lock_guard<PiMutex> l(limits_mtx_);
     if (const char* why = recover_refusal_locked()) return {false, why};
   }
   if (contact_latched()) return {false, kContactRefusal};
@@ -1328,13 +1333,13 @@ RecoverResult Supervisor::recover_joint_limits() {
   if (!queue_recovery(fb.q, false)) {
     // The state moved since the look above (a check, another caller, a drop): say
     // why as it stands now, not that the joints are within.
-    std::lock_guard<std::mutex> l(limits_mtx_);
+    std::lock_guard<PiMutex> l(limits_mtx_);
     const char* why = recover_refusal_locked();
     return {false, why ? why : "the arm state changed; try again"};
   }
   std::array<bool, kinova::kNumJoints> moving;
   {
-    std::lock_guard<std::mutex> l(limits_mtx_);
+    std::lock_guard<PiMutex> l(limits_mtx_);
     moving = recovery_moving_;
   }
   std::string joints;

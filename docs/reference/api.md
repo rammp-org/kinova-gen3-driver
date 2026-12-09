@@ -510,6 +510,10 @@ RtReport enable_rt(const RtConfig&);   // best-effort; NEVER throws (degrades to
 // SCHED_FIFO `priority` on another, already-running thread, then pin it to `cpu` (-1 = no pinning)
 // only if the priority took. NEVER throws; returns "" on success, else what failed.
 std::string raise_thread(pthread_t thread, int priority, int cpu);
+// For a raised thread on the shared cores: take `avoid_cpu` (the RT core; -1 = none) out of its
+// affinity, then SCHED_FIFO | SCHED_RESET_ON_FORK at `priority`. Refuses if `avoid_cpu` is its
+// only core. NEVER throws; returns "" on success, else what failed.
+std::string raise_shared_thread(pthread_t thread, int priority, int avoid_cpu);
 
 struct ResourceUsage { uint64_t minflt, majflt, nvcsw, nivcsw; };
 ResourceUsage read_usage();            // getrusage(RUSAGE_THREAD) — per calling thread
@@ -519,7 +523,11 @@ std::string introspect();              // applied sched policy/priority/affinity
 `enable_rt` is best-effort: without privileges it logs a note and runs at
 `SCHED_OTHER` (no hard-RT guarantees, but it still runs). `raise_thread` is for
 threads the driver doesn't create, such as the KORTEX SDK's UDP receive thread
-(`KortexTransport`'s `rx_priority`/`rx_cpu`). The driver needs **no
+(`KortexTransport`'s `rx_priority`/`rx_cpu`). `raise_shared_thread` is for the
+`Supervisor`'s sampler, which must outrank ordinary load without landing on the
+RT core or passing FIFO on to threads a backend callback starts. Locks such a
+thread shares with normal threads should be a `PiMutex` (`pi_mutex.h`), so a
+preempted holder inherits its priority. The driver needs **no
 runtime sudo** — see [Real-Time Tuning](../rt-tuning.md). `majflt+=0` across a run
 proves memory stayed locked.
 

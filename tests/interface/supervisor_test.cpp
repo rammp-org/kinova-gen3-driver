@@ -1460,6 +1460,21 @@ TEST(SupervisorDepsTest, ThrowsNamingTheMissingDependency) {
   }
 }
 
+// The sampler may run at SCHED_FIFO and paces with sleep_for(1 / sampler_hz):
+// a rate whose period rounds to zero (or NaN) would spin it and starve every
+// normal thread on its core, so the constructor refuses it.
+TEST(SupervisorDepsTest, ThrowsOnASamplerRateOutOfRange) {
+  SupFix f;
+  for (double hz : {0.0, -1.0, std::nan(""), std::numeric_limits<double>::infinity(), 1e9}) {
+    interface::SupervisorDeps d = f.deps;
+    d.cfg.sampler_hz = hz;
+    EXPECT_THROW(interface::Supervisor{d}, std::invalid_argument) << "sampler_hz " << hz;
+  }
+  interface::SupervisorDeps d = f.deps;
+  d.cfg.sampler_hz = interface::kMaxSamplerHz;
+  EXPECT_NO_THROW(interface::Supervisor{d});
+}
+
 TEST(SupervisorDepsTest, AcceptsAFullyPopulatedSetOfDependencies) {
   SupFix f;  // the fixture builds a complete deps set
   f.sup.start();
@@ -1731,7 +1746,8 @@ TEST(SupervisorSpeed, ADefaultConstructedGoalIsFullSpeed) {
 // argument at those call sites still passed the full suite before this test
 // existed. These two use the real wall clock, so the sleeps are sized well
 // past the unscaled duration to absorb sampler-thread scheduling jitter
-// (the sampler is a plain sleep_for loop at sampler_hz, a normal thread on CI) rather
+// (the sampler is a plain sleep_for loop at sampler_hz, at SCHED_FIFO only where the
+// host grants rtprio and a normal thread elsewhere, CI included) rather
 // than chasing a tight bound that would make the test flaky instead of slow.
 TEST(SupervisorSpeed, GoalScaleReachesTheExecutorAndStretchesWallDuration) {
   SupFix f;
