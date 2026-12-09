@@ -21,8 +21,25 @@ that heading to the new version and bumps `package.xml`.
   tick held the mode's target while the rate limiter braked the arm. Measured on
   the arm: stalls over 5 ms went from 4.0 per second of motion to none, and the
   longest from 15.0 ms to 2.2 ms. Best effort, like the RT loop's own priority:
-  without the `rtprio` grant the thread stays normal and stderr says so. No API
-  change beyond the new config field.
+  without the `rtprio` grant the thread stays normal and stderr says so.
+- The raised sampler is now contained. The RT loop's core is taken out of its
+  affinity (it stays normal, with a stderr note, if that is its only core). It
+  is raised with `SCHED_RESET_ON_FORK`, so threads started from inside a backend
+  callback come up normal. The six `Supervisor` mutexes are priority-inheriting
+  (`kinova::PiMutex`, new), so a preempted pump or backend thread cannot hold
+  the sampler off. New `raise_shared_thread()` in `rt_system.h` does the first
+  two.
+
+### Changed
+
+- `SupervisorConfig::sampler_priority` moved to the end of the struct, after
+  `mode_settle_s`. Code that initialises `SupervisorConfig` positionally and
+  was written against 2.1.0 keeps its meaning; code written against the
+  unreleased layout with the field second must move it. Recompile anything
+  built against the header.
+- The `Supervisor` constructor throws `std::invalid_argument` unless
+  `0 < sampler_hz <= 10000` (`kMaxSamplerHz`). At `SCHED_FIFO` a period that
+  rounds to zero would spin and starve its core.
 
 ## [2.1.0] — 2026-12-08
 
