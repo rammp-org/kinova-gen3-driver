@@ -12,31 +12,38 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-12-09
+
+### Added
+
+- `SupervisorConfig::sampler_priority` (default 5), the sampler thread's
+  `SCHED_FIFO` priority; 0 keeps it a normal thread. Appended after
+  `mode_settle_s`, so positional initialisers written against 2.1.0 keep their
+  meaning. Recompile anything built against the header: the struct grew.
+- `kinova::raise_shared_thread()` in `rt_system.h`: raises a thread that stays
+  on the shared cores to `SCHED_FIFO | SCHED_RESET_ON_FORK`, after taking the
+  RT loop's core out of its affinity.
+- `kinova::PiMutex` (`pi_mutex.h`), a priority-inheriting mutex for locks a
+  raised thread shares with normal threads.
+
 ### Fixed
 
 - Rough arm motion on a loaded host (rammp-deployments#280). `Supervisor::start()`
   now raises the sampler thread to `SCHED_FIFO` `SupervisorConfig::sampler_priority`
-  (new, default 5; 0 keeps it a normal thread). As a normal thread it waited
-  92–136 ms of every second on the Jetson with six cameras running, and each lost
-  tick held the mode's target while the rate limiter braked the arm. Measured on
+  (default 5). As a normal thread it waited 92–136 ms of every second on the
+  Jetson with six cameras running, and each lost tick held the mode's target
+  while the rate limiter braked the arm. Measured on
   the arm: stalls over 5 ms went from 4.0 per second of motion to none, and the
   longest from 15.0 ms to 2.2 ms. Best effort, like the RT loop's own priority:
   without the `rtprio` grant the thread stays normal and stderr says so.
 - The raised sampler is now contained. The RT loop's core is taken out of its
   affinity (it stays normal, with a stderr note, if that is its only core). It
   is raised with `SCHED_RESET_ON_FORK`, so threads started from inside a backend
-  callback come up normal. The six `Supervisor` mutexes are priority-inheriting
-  (`kinova::PiMutex`, new), so a preempted pump or backend thread cannot hold
-  the sampler off. New `raise_shared_thread()` in `rt_system.h` does the first
-  two.
+  callback come up normal. The six `Supervisor` mutexes are `PiMutex`, so a
+  preempted pump or backend thread cannot hold the sampler off.
 
 ### Changed
 
-- `SupervisorConfig::sampler_priority` moved to the end of the struct, after
-  `mode_settle_s`. Code that initialises `SupervisorConfig` positionally and
-  was written against 2.1.0 keeps its meaning; code written against the
-  unreleased layout with the field second must move it. Recompile anything
-  built against the header.
 - The `Supervisor` constructor throws `std::invalid_argument` unless
   `0 < sampler_hz <= 10000` (`kMaxSamplerHz`). At `SCHED_FIFO` a period that
   rounds to zero would spin and starve its core.
@@ -615,7 +622,8 @@ full list, and none of these are API:
 - A KORTEX-enabled `install()` bakes the build machine's SDK path into the
   exported target, so it is not relocatable ([#50]).
 
-[Unreleased]: https://github.com/rammp-org/kinova-gen3-driver/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/rammp-org/kinova-gen3-driver/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/rammp-org/kinova-gen3-driver/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/rammp-org/kinova-gen3-driver/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/rammp-org/kinova-gen3-driver/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/rammp-org/kinova-gen3-driver/compare/v1.1.1...v1.2.0
