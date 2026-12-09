@@ -12,6 +12,18 @@ that heading to the new version and bumps `package.xml`.
 
 ## [Unreleased]
 
+### Fixed
+
+- Rough arm motion on a loaded host (rammp-deployments#280). `Supervisor::start()`
+  now raises the sampler thread to `SCHED_FIFO` `SupervisorConfig::sampler_priority`
+  (new, default 5; 0 keeps it a normal thread). As a normal thread it waited
+  92–136 ms of every second on the Jetson with six cameras running, and each lost
+  tick held the mode's target while the rate limiter braked the arm. Measured on
+  the arm: stalls over 5 ms went from 4.0 per second of motion to none, and the
+  longest from 15.0 ms to 2.2 ms. Best effort, like the RT loop's own priority:
+  without the `rtprio` grant the thread stays normal and stderr says so. No API
+  change beyond the new config field.
+
 ## [2.1.0] — 2026-12-08
 
 ### Added

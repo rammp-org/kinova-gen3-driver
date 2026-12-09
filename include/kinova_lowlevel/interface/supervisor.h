@@ -43,6 +43,15 @@ struct SupervisorConfig {
   // Match the 1 kHz RT loop: at 250 Hz each target was held ~4 ms and the rate
   // limiter turned a smooth plan into a staircase.
   double sampler_hz = 1000.0;
+  // SCHED_FIFO priority for the sampler thread; 0 leaves it a normal thread.
+  // It hands the modes one target per tick, so every tick it loses to other
+  // load is a target held too long: the modes' rate limiter brakes the arm,
+  // then lets it catch up, and a planned motion looks rough. As a normal
+  // thread on a loaded host it waited about 100 ms of every second. Keep it
+  // far below the RT loop, the UDP receive thread and the NIC IRQ threads; it
+  // only has to outrank ordinary load. Not pinned: it must stay off the RT
+  // loop's core. Best effort, like RtConfig::priority.
+  int sampler_priority = 5;
   double pump_hz = 100.0;
   double mode_settle_s = 0.25;
 };

@@ -2,10 +2,12 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <string>
 
 #include "kinova_lowlevel/cartesian.h"  // ee_wrench_from_residual
+#include "kinova_lowlevel/rt_system.h"  // raise_thread
 namespace kinova::interface {
 using clock = std::chrono::steady_clock;
 static double secs_since(clock::time_point t0) {
@@ -97,6 +99,17 @@ void Supervisor::start() {
   arm_limits_check(true);  // a run start (with no ArmLink, the only one)
   running_.store(true);
   sampler_ = std::thread([this] { sampler_loop(); });
+  if (cfg_.sampler_priority > 0) {
+    // Raised from here, not from inside the thread, so pump_ below is spawned
+    // by a normal thread and does not inherit the policy.
+    const std::string err =
+        kinova::raise_thread(sampler_.native_handle(), cfg_.sampler_priority, -1);
+    if (err.empty()) {
+      std::fprintf(stderr, "Supervisor: sampler thread SCHED_FIFO %d\n", cfg_.sampler_priority);
+    } else {
+      std::fprintf(stderr, "Supervisor: sampler thread stays a normal thread: %s\n", err.c_str());
+    }
+  }
   pump_ = std::thread([this] { pump_loop(); });
 }
 void Supervisor::stop() {

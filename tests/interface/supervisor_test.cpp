@@ -1731,7 +1731,7 @@ TEST(SupervisorSpeed, ADefaultConstructedGoalIsFullSpeed) {
 // argument at those call sites still passed the full suite before this test
 // existed. These two use the real wall clock, so the sleeps are sized well
 // past the unscaled duration to absorb sampler-thread scheduling jitter
-// (the sampler is a plain sleep_for loop at sampler_hz, not RT-pinned) rather
+// (the sampler is a plain sleep_for loop at sampler_hz, a normal thread on CI) rather
 // than chasing a tight bound that would make the test flaky instead of slow.
 TEST(SupervisorSpeed, GoalScaleReachesTheExecutorAndStretchesWallDuration) {
   SupFix f;
