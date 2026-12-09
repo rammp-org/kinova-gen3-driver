@@ -25,6 +25,7 @@
 #include "kinova_lowlevel/joint_target_sink.h"
 #include "kinova_lowlevel/joint_torque_mode.h"
 #include "kinova_lowlevel/joint_velocity_mode.h"
+#include "kinova_lowlevel/pi_mutex.h"
 #include "kinova_lowlevel/rt_executor.h"
 #include "kinova_lowlevel/velocity_reference.h"
 namespace kinova::interface {
@@ -41,20 +42,27 @@ inline kinova::JointVec sampled_q(bool loaded, const kinova::JointVec& fresh,
 
 struct SupervisorConfig {
   // Match the 1 kHz RT loop: at 250 Hz each target was held ~4 ms and the rate
-  // limiter turned a smooth plan into a staircase.
+  // limiter turned a smooth plan into a staircase. The constructor throws
+  // unless 0 < sampler_hz <= kMaxSamplerHz: at SCHED_FIFO a period that rounds
+  // to zero would spin and starve every normal thread on its core.
   double sampler_hz = 1000.0;
+  double pump_hz = 100.0;
+  double mode_settle_s = 0.25;
   // SCHED_FIFO priority for the sampler thread; 0 leaves it a normal thread.
   // It hands the modes one target per tick, so every tick it loses to other
   // load is a target held too long: the modes' rate limiter brakes the arm,
   // then lets it catch up, and a planned motion looks rough. As a normal
   // thread on a loaded host it waited about 100 ms of every second. Keep it
   // far below the RT loop, the UDP receive thread and the NIC IRQ threads; it
-  // only has to outrank ordinary load. Not pinned: it must stay off the RT
-  // loop's core. Best effort, like RtConfig::priority.
+  // only has to outrank ordinary load. Best effort, like RtConfig::priority.
+  // When raised, start() also: takes the RT loop's core (RtConfig::cpu) out of
+  // its affinity, sets SCHED_RESET_ON_FORK so threads a backend callback
+  // starts from it come up normal, and every Supervisor lock it shares with
+  // other threads is a PiMutex. Last in the struct so positional initialisers
+  // written before it existed keep their meaning.
   int sampler_priority = 5;
-  double pump_hz = 100.0;
-  double mode_settle_s = 0.25;
 };
+inline constexpr double kMaxSamplerHz = 10000.0;
 
 // Everything the Supervisor needs, in one named place.
 //
@@ -281,7 +289,7 @@ class Supervisor : public CommandSink,
   // Serialises the monitor's single-writer calls (set_thresholds, request_clear)
   // and guards the three fields below. Taken before stream_mtx_ / q_mtx_ (clear_contact
   // halts under it); never taken under either. Never on the RT path.
-  std::mutex contact_mtx_;
+  PiMutex contact_mtx_;
   ContactProfile contact_profile_ = ContactProfile::kDefault;  // last accepted
   JointVec contact_theta_ = JointVec::Zero();                  // what it resolved to
   ContactStatus contact_status_{};  // last whole status read, for a torn one
@@ -325,7 +333,7 @@ class Supervisor : public CommandSink,
   // What a bare command (ImpedanceGains{} == kSessionDefault) resolves to.
   // Initially the kMedium profile; replaced whole by on_set_gains. Guarded by
   // gains_mtx_, which also serialises the imp_.set_gains writer sites.
-  std::mutex gains_mtx_;
+  PiMutex gains_mtx_;
   JointImpedanceParams session_default_params_ = profile_params(GainsProfile::kMedium);
 
   StreamingSession session_;              // streaming-tier lifecycle
@@ -342,7 +350,7 @@ class Supervisor : public CommandSink,
   // cannot disarm the watchdog a re-open has just armed, and serialises the
   // gripper's set_target() against on_halt's release(). Backend/sampler threads
   // only -- never taken on the RT path, and never held across the mode settle.
-  std::mutex stream_mtx_;
+  PiMutex stream_mtx_;
   JointVec stream_hold_q_ = JointVec::Zero();   // last-good measured q for the teardown hold
   bool have_hold_q_ = false;                    // false until the first successful snapshot read
   std::chrono::steady_clock::time_point t0_{};  // time origin for session stamps; set in start()
@@ -371,12 +379,12 @@ class Supervisor : public CommandSink,
   // the sampler needs the jacobian for the twist resolution. Both threads are
   // non-RT; this mutex never appears on the RT path. Taken AFTER stream_mtx_
   // when both are held (sampler tick) -- keep that order.
-  std::mutex dyn_mtx_;
+  PiMutex dyn_mtx_;
 
   kinova::Jacobian6 pump_J_;            // preallocated; pump thread only
   JointVec pump_g_ = JointVec::Zero();  // gravity scratch; pump thread only
 
-  std::mutex q_mtx_;
+  PiMutex q_mtx_;
   std::deque<Inbound> inbox_;                               // backend -> sampler handoff
   bool halt_pending_ = false;                               // guarded by q_mtx_
   HaltReason halt_reason_ = HaltReason::kOwnershipRevoked;  // guarded by q_mtx_
@@ -387,7 +395,7 @@ class Supervisor : public CommandSink,
 
   // Joint limits. limits_mtx_ is a leaf: nothing else is ever taken under it.
   std::function<bool()> estop_probe_;  // set before start(), read-only after
-  std::mutex limits_mtx_;
+  PiMutex limits_mtx_;
   JointLimitsStatus limits_;                                // guarded by limits_mtx_
   JointVec recovery_target_ = JointVec::Zero();             // guarded by limits_mtx_
   std::array<bool, kinova::kNumJoints> recovery_moving_{};  // guarded by limits_mtx_

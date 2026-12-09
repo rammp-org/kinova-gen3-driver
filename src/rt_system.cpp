@@ -128,6 +128,28 @@ std::string raise_thread(pthread_t thread, int priority, int cpu) {
   return "";
 }
 
+std::string raise_shared_thread(pthread_t thread, int priority, int avoid_cpu) {
+  if (avoid_cpu >= 0) {
+    cpu_set_t set;
+    if (int err = pthread_getaffinity_np(thread, sizeof(set), &set)) {
+      return std::string("reading affinity failed: ") + std::strerror(err);
+    }
+    CPU_CLR(avoid_cpu, &set);
+    if (CPU_COUNT(&set) == 0) {
+      return "its only allowed CPU is " + std::to_string(avoid_cpu) + ", the RT loop's core";
+    }
+    if (int err = pthread_setaffinity_np(thread, sizeof(set), &set)) {
+      return "moving off CPU " + std::to_string(avoid_cpu) + " failed: " + std::strerror(err);
+    }
+  }
+  struct sched_param p{};
+  p.sched_priority = priority;
+  if (int err = pthread_setschedparam(thread, SCHED_FIFO | SCHED_RESET_ON_FORK, &p)) {
+    return std::string("SCHED_FIFO failed: ") + std::strerror(err);
+  }
+  return "";
+}
+
 ResourceUsage read_usage() {
   ResourceUsage u;
   struct rusage ru{};
